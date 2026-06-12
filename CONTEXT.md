@@ -36,6 +36,19 @@ start.py : PYTHONUTF8=1 aux enfants + garde anti-boucle-de-crash (5 relances/2mi
 - L'ancien verrou FICHIER ml_bot.lock était fail-open (lock périmé/exception → volé)
   → SUPPRIMÉ. Ne jamais revenir à un fichier PID.
 
+## Améliorations structurelles (12/06/2026)
+- **Git initialisé** (.gitignore : venv/data/logs/.env/états JSON). Committer par lots logiques.
+- **config.py = loader** : watchlists/thresholds/notify/etc. vivent dans `config/config.yaml`
+  (source unique, fail-fast). API `from config import THRESHOLDS...` inchangée.
+- **Régime unifié** : `ml/market_regime.get_regime()` sans arg → tendance+VIX de
+  momentum/regime.py (mapping BULL/NEUTRE/RISK_OFF → normal/stress/crise), repli VIX seul ;
+  `get_regime(vix=x)` reste VIX-seul (tests). Flag `regime.use_trend_filter`.
+- **Toggle auto-trade SUPPRIMÉ** du dashboard (badge "BOT ML SEUL") ; les endpoints
+  /api/trading/toggle et /auto-trade refusent l'activation (410). Le système à règles est mort.
+- **safe_json.dump_atomic** (tmp + os.replace) sur tous les fichiers d'état JSON.
+- **main.py** : sleep 1s/ticker uniquement si appel Finnhub réel (pas si WebSocket) → passage ~5s.
+- CLAUDE.md compact à la racine (instructions Claude, économie de tokens).
+
 ## Structure fichiers
 ```
 config.py            WATCHLISTS (34 tickers, 6 secteurs), THRESHOLDS, STOCKS
