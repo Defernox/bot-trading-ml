@@ -60,6 +60,16 @@ start.py : PYTHONUTF8=1 aux enfants + garde anti-boucle-de-crash (5 relances/2mi
 - **Lot C (12/06)** : ruff (pyproject.toml, E9/F/B/PLE) + hook .git/hooks/pre-commit
   (ruff+pytest avant chaque commit, bypass --no-verify) ; race _watchdog alpaca_stream
   corrigée (liaison explicite) ; constants.py (types alerte, statuts ML).
+- **Lots D/E/F (13/06)** : remote GitHub privé https://github.com/Defernox/market_agent
+  + CI Actions (ruff+pytest à chaque push) ; tools/backup_data.ps1 (zip data/ rotation
+  14 j) ; tools/watchdog.py (sonde port 47791, alerte SYSTEME dédupliquée, relance auto
+  via data/watchdog_autorestart.flag) ; alerte Discord crash-loop dans start.py ;
+  reconcile.py (5 contrôles broker quotidiens via daily_summary : ordres orphelins,
+  cash négatif, somme poches, doublons Alpaca/IBKR, dérive equity — skip si IBKR off) ;
+  P&L par poche + ordres par stratégie dans le résumé (DCA et ML loguent log_trade) ;
+  3 tâches planifiées via tools/install_taches_planifiees.ps1 (À LANCER PAR L'UTILISATEUR :
+  backup 23h30, watchdog 10 min, momentum paper 22h15). Type alerte SYSTEME (push).
+  requirements.txt corrigé (ta, pas pandas-ta) + ruff/matplotlib.
 
 ## Structure fichiers
 ```

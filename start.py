@@ -139,6 +139,17 @@ while True:
                 log.error(f"{name} a planté {restart_counts[name]} fois en "
                           f"<{RESTART_WINDOW_SEC}s — relance suspendue 5 min. "
                           f"Les autres processus continuent.")
+                try:   # boucle de crash = incident système → push Discord
+                    from discord_alert import send_custom_alert
+                    send_custom_alert(
+                        alert_type="SYSTEME",
+                        title=f"🛑 {name} en boucle de crash",
+                        message=(f"{restart_counts[name]} arrêts en moins de "
+                                 f"{RESTART_WINDOW_SEC}s — relance suspendue 5 min. "
+                                 f"Voir logs/start.log et le log du process."),
+                        color="red")
+                except Exception:
+                    log.exception("Alerte crash-loop non envoyée")
                 time.sleep(300)
                 restart_counts[name] = 0
                 continue

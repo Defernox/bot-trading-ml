@@ -864,11 +864,16 @@ class MLBot:
             log.info("  DCA : [DRY-RUN] ordre non envoyé")
             return
         try:
-            from trading_engine import place_simple_order
+            from trading_engine import log_trade, place_simple_order
             result = place_simple_order(etf, "buy", round(tranche, 2))
             self._DCA_STAMP.parent.mkdir(exist_ok=True)
             self._DCA_STAMP.write_text(today)
             log.info(f"  DCA : ordre envoyé (id {result.get('id', '?')})")
+            try:   # page Ordres + attribution par stratégie
+                log_trade(etf, "buy", round(tranche, 2), score=0,
+                          order=result, ia_reason="DCA passif")
+            except Exception:
+                log.debug("trade_log DCA non mis à jour", exc_info=True)
             try:
                 from discord_alert import send_custom_alert
                 send_custom_alert(

@@ -173,7 +173,7 @@ thresholds:
 notify:
   # Types d'alerte autorisés à pousser sur Discord immédiatement.
   # PRIX / VOLUME / TECHNIQUE / INSIDER absents = résumé du soir uniquement.
-  push_types: [ML, MOMENTUM, IBKR, WHALE, MARCHE, CLUSTER, VIX, RESUME]
+  push_types: [ML, MOMENTUM, IBKR, WHALE, MARCHE, CLUSTER, VIX, RESUME, SYSTEME]
 
   # Filtres de pertinence (évitent aussi de polluer le résumé)
   price_rel_market_pct: 2.0     # alerte PRIX si |ticker% − SPY%| ≥ 2 pts

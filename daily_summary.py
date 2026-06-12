@@ -112,10 +112,64 @@ def _alerts_today() -> dict[str, list[dict]]:
     return groups
 
 
+def _pockets_day_change() -> dict:
+    """Valeur + variation jour de chaque poche (2 derniers snapshots)."""
+    import json
+    path = Path(__file__).parent / "data" / "portfolio_snapshots.json"
+    try:
+        snaps = json.loads(path.read_text(encoding="utf-8"))
+        if not snaps:
+            return {}
+
+        def _val(p):
+            return float(p.get("market_value", 0) if isinstance(p, dict) else p or 0)
+
+        last = {k: _val(v) for k, v in (snaps[-1].get("pockets") or {}).items()}
+        prev = {k: _val(v) for k, v in (snaps[-2].get("pockets") or {}).items()} \
+            if len(snaps) >= 2 else {}
+        return {k: {"value": v, "change": v - prev.get(k, v)}
+                for k, v in last.items()}
+    except Exception:
+        return {}
+
+
+def _trades_by_strategy() -> dict:
+    """Activité du jour par stratégie (trade_log.json, champ ia_reason)."""
+    import json
+    path = Path(__file__).parent / "trade_log.json"
+    today = date.today().isoformat()
+    out: dict[str, dict] = {}
+    try:
+        for t in json.loads(path.read_text(encoding="utf-8")):
+            if not str(t.get("date", "")).startswith(today):
+                continue
+            reason = str(t.get("ia_reason") or "manuel")
+            strategy = ("Bot ML" if reason.startswith("Bot ML")
+                        else "DCA" if reason.startswith("DCA")
+                        else "manuel")
+            s = out.setdefault(strategy, {"n": 0, "notional": 0.0})
+            s["n"] += 1
+            s["notional"] += float(t.get("notional") or 0)
+    except Exception:
+        pass
+    return out
+
+
+def _reconciliation() -> list[str]:
+    try:
+        import reconcile
+        return reconcile.run_checks()
+    except Exception as e:
+        return [f"contrôles indisponibles : {e}"]
+
+
 def collect() -> dict:
     return {"date": date.today().isoformat(), "market": _market_snapshot(),
             "regime": _regime(), "portfolio": _portfolio(),
-            "ml_trades": _ml_trades_today(), "alerts": _alerts_today()}
+            "ml_trades": _ml_trades_today(), "alerts": _alerts_today(),
+            "pockets": _pockets_day_change(),
+            "strategies": _trades_by_strategy(),
+            "anomalies": _reconciliation()}
 
 
 # ── Mise en forme ─────────────────────────────────────────────
@@ -189,6 +243,28 @@ def build_fields(d: dict) -> tuple[str, list[dict]]:
     else:
         fields.append({"name": "🤖 Bot ML", "value": "Aucun trade aujourd'hui",
                        "inline": False})
+
+    # Par poche (valeur + variation jour) et activité par stratégie
+    pockets = d.get("pockets") or {}
+    if pockets:
+        labels = {"passive_etf": "ETF passif", "active_stocks": "Actions",
+                  "forex_options": "Forex/Opt", "cash_reserve": "Cash"}
+        lines = [f"{labels.get(k, k)} **${v['value']:,.0f}** ({v['change']:+,.0f}$)"
+                 for k, v in sorted(pockets.items(), key=lambda x: -x[1]["value"])]
+        strat = d.get("strategies") or {}
+        if strat:
+            lines.append("Ordres du jour : " + " · ".join(
+                f"{name} {s['n']}× (${s['notional']:,.0f})"
+                for name, s in strat.items()))
+        fields.append({"name": "📂 Par poche / stratégie",
+                       "value": "\n".join(lines)[:1024], "inline": False})
+
+    # Contrôles de réconciliation broker (reconcile.py)
+    anomalies = d.get("anomalies") or []
+    fields.append({"name": "🔎 Contrôles broker",
+                   "value": ("✅ Tous les contrôles passent" if not anomalies
+                             else "\n".join(f"⚠️ {a}" for a in anomalies[:6])),
+                   "inline": False})
 
     # Activité watchlist (agrégée depuis alerts.db)
     al = d["alerts"]
