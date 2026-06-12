@@ -20,12 +20,10 @@ import logging
 import logging.handlers
 import os
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 import pandas as pd
-import numpy as np
 import yaml
 import yfinance as yf
 from dotenv import load_dotenv
@@ -590,7 +588,6 @@ class DataPipeline:
 # ── Point d'entrée ─────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    import sys
 
     print("=" * 60)
     print("  DataPipeline — Test de collecte")

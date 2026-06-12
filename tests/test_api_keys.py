@@ -1,9 +1,7 @@
 """Tests du registre central des clés API (api_keys.py)."""
-import os
 import sys
 from pathlib import Path
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import api_keys

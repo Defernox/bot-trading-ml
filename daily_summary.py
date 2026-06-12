@@ -167,10 +167,10 @@ def build_fields(d: dict) -> tuple[str, list[dict]]:
     # Trades ML du jour — seuls les ordres EXÉCUTÉS sont détaillés ; les
     # simples signaux (non tradés) ne sont que comptés.
     trades = d["ml_trades"]
+    from constants import ML_STATUS_SIGNAL_ONLY
     executed = [t for t in trades
                 if float(t.get("notional") or 0) > 0
-                and str(t.get("status", "")).lower() not in ("signal", "skipped",
-                                                             "rejected")]
+                and str(t.get("status", "")).lower() not in ML_STATUS_SIGNAL_ONLY]
     if executed:
         lines = [f"**{t.get('ticker')}** {t.get('side', '?').upper()} "
                  f"~${float(t.get('notional') or 0):,.0f} "

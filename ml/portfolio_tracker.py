@@ -275,7 +275,6 @@ class PortfolioTracker:
         if not self.snapshots:
             return {}
         latest = self.snapshots[-1]
-        returns = self._returns_series()
 
         return {
             "portfolio_value": latest["portfolio_value"],
@@ -474,7 +473,7 @@ if __name__ == "__main__":
         snapshot = tracker.update(fake_account, fake_positions)
 
     metrics = tracker.current_metrics()
-    print(f"\nMétriques après 30 jours :")
+    print("\nMétriques après 30 jours :")
     for k, v in metrics.items():
         print(f"  {k:<25} : {v}")
 

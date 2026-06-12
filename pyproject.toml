@@ -1,0 +1,27 @@
+# Outillage qualité — market_agent (lot C, 12/06/2026)
+
+[tool.ruff]
+line-length = 110
+target-version = "py313"          # 3.14 pas encore reconnu par ruff
+exclude = ["venv", "data", "logs", "models", "__pycache__"]
+
+[tool.ruff.lint]
+# Conservateur : erreurs réelles d'abord (pas de réécriture cosmétique massive)
+select = [
+    "E9",     # erreurs de syntaxe / indentation
+    "F",      # pyflakes : imports inutilisés, variables non définies, etc.
+    "B",      # bugbear : pièges classiques (mutable default, except trop large...)
+    "PLE",    # pylint errors
+]
+ignore = [
+    "B008",   # appels dans les défauts d'argument (pattern FastAPI Query/Depends)
+    "B904",   # raise ... from err (à introduire progressivement)
+    "B007",   # variable de boucle non utilisée (cosmétique)
+    "B905",   # zip(strict=) explicite (pédant, séries toujours alignées ici)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["F841", "B011", "B017"]   # patterns de test tolérés
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

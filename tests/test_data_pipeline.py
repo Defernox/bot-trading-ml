@@ -8,9 +8,7 @@ Les appels API externes sont mockés.
 import pytest
 import pandas as pd
 import numpy as np
-from datetime import datetime, timezone
-from unittest.mock import patch, MagicMock
-import tempfile
+from unittest.mock import patch
 import os
 import sys
 
@@ -23,7 +21,6 @@ from ml.data_pipeline import (
     normalize_ohlcv,
     handle_missing,
     detect_anomalies,
-    load_config,
 )
 
 

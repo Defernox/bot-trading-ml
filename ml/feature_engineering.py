@@ -378,7 +378,7 @@ class FeatureEngineer:
 # ── Point d'entrée ─────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    import sys, os
+    import sys
     sys.path.insert(0, str(Path(__file__).parent.parent))
 
     from ml.data_pipeline import DataPipeline

@@ -11,7 +11,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import ml.alert_system as alert_module
-from ml.alert_system import MLAlertSystem, _send_embed, _send_plain
+from ml.alert_system import MLAlertSystem, _send_embed
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────

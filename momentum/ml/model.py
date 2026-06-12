@@ -115,7 +115,7 @@ def render_report(report: dict) -> str:
         f"  AUC validation (2022-23) : {meta['auc_val']:.3f}",
         f"  AUC test (2024+)         : {meta['auc_test']:.3f}",
         f"  Expectancy R test SANS   : {meta['expectancy_r_test_sans_filtre']:+.3f}",
-        f"  Expectancy R test AVEC   : "
+        "  Expectancy R test AVEC   : "
         + (f"{meta['expectancy_r_test_avec_filtre']:+.3f}"
            if meta['expectancy_r_test_avec_filtre'] is not None else "n/a"),
         f"  Signaux gardés (≥ {meta['min_proba']}) : "

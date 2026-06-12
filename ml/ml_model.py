@@ -25,7 +25,6 @@ import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.feature_selection import SelectKBest, f_classif
 from sklearn.metrics import accuracy_score, precision_score, recall_score
-from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -501,7 +500,7 @@ if __name__ == "__main__":
     print("\n[3] Walk-forward validation (XGBoost)...")
     model = MLModel(model_type="xgb" if XGB_AVAILABLE else "rf", signal_threshold=0.55)
     metrics = model.walk_forward_validate(X, y, forward_returns=fwd_ret)
-    print(f"\n  Résultats :")
+    print("\n  Résultats :")
     for k, v in metrics.items():
         if not isinstance(v, list):
             print(f"    {k}: {v}")

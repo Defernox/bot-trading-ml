@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import logging
-import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -645,7 +644,7 @@ class MLBot:
         (cas critique EU/IBKR : ordre 'PreSubmitted' → pas encore de position).
         """
         pending = {"presubmitted", "submitted", "pendingsubmit", "pending_new",
-                   "accepted", "new", "partially_filled", "pendingsubmit"}
+                   "accepted", "new", "partially_filled"}
         tickers: set = set()
         try:
             for o in self.engine.alpaca.get_orders(status="open", limit=100):

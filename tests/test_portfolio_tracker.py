@@ -2,7 +2,6 @@
 tests/test_portfolio_tracker.py — Tests de portfolio_tracker.py
 """
 
-import json
 import sys
 from pathlib import Path
 import numpy as np

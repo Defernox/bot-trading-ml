@@ -20,7 +20,6 @@ import sqlite3
 from datetime import date, datetime
 from pathlib import Path
 from threading import Lock
-from typing import Optional
 
 log = logging.getLogger(__name__)
 

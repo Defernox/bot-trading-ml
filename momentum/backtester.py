@@ -25,7 +25,7 @@ from momentum.cfg import get
 from momentum.exits import ExitOrder, check_position, regime_exit_actions
 from momentum.indicators import enrich
 from momentum.portfolio import Portfolio, Position
-from momentum.regime import RISK_OFF, BULL, NEUTRE, compute_regime_series
+from momentum.regime import RISK_OFF, NEUTRE, compute_regime_series
 from momentum.risk import KillSwitchState
 from momentum.screener import rank_watchlist, universe_tickers
 from momentum.signals import Signal, scan

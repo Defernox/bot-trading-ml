@@ -263,7 +263,7 @@ def get_macro_snapshot() -> dict:
                 # CPI : niveau d'indice → inflation = variation sur 12 mois.
                 # Match par DATE (les séries FRED peuvent avoir des trous,
                 # ex. oct. 2025 manquant → l'index 12 serait faux).
-                def _yoy(idx: int) -> float | None:
+                def _yoy(idx: int, obs=obs) -> float | None:
                     ref_date, ref_val = obs[idx]
                     target = f"{int(ref_date[:4]) - 1}{ref_date[4:]}"
                     base = next((v for d, v in obs if d == target), None)

@@ -252,7 +252,7 @@ def main():
     for secteur, tickers in WATCHLISTS.items():
         print(f"  {secteur:<20} : {', '.join(tickers)}")
     print(f"\n  Temps réel    : chaque passage (~35s / {len(STOCKS)} stocks)")
-    print(f"  Journalier    : toutes les 60 min max")
+    print("  Journalier    : toutes les 60 min max")
     print(f"  Total actions : {len(STOCKS)}")
     print("=" * 60)
     print("\nAgent actif en continu. Ctrl+C pour arrêter.\n")

@@ -27,7 +27,6 @@ import logging
 import os
 import time
 from abc import ABC, abstractmethod
-from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -64,7 +63,7 @@ try:
         _asyncio.set_event_loop(_asyncio.new_event_loop())
     from ib_insync import (
         IB, Stock, Forex, Contract,
-        MarketOrder, LimitOrder, StopOrder, BracketOrder,
+        MarketOrder, LimitOrder, StopOrder,
     )
     IB_AVAILABLE = True
 except Exception as _e:   # ImportError OU RuntimeError (boucle asyncio)
@@ -229,10 +228,11 @@ class AlpacaBroker(BrokerBase):
                     try:
                         requests.delete(f"{self.base_url}/v2/orders/{oid}",
                                         headers=self._headers(), timeout=10)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+                    except Exception as e:
+                        # la clôture suivante échouera en 403 — garder la cause
+                        log.warning(f"[ALPACA] cancel ordre {oid} ({ticker}) : {e}")
+        except Exception as e:
+            log.warning(f"[ALPACA] listing ordres ouverts {ticker} : {e}")
 
     def close_position(self, ticker: str) -> dict:
         # D'abord lever les ordres bracket qui « tiennent » la position

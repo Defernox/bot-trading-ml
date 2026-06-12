@@ -18,7 +18,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-import numpy as np
 import pandas as pd
 import yaml
 
@@ -435,9 +434,7 @@ class RiskManager:
             if not price:
                 continue
 
-            avg_entry    = float(pos.get("avg_entry_price", 0))
-            market_value = float(pos.get("market_value", 0))
-            qty_raw      = float(pos.get("qty", 1))
+            avg_entry = float(pos.get("avg_entry_price", 0))
 
             if avg_entry <= 0:
                 continue

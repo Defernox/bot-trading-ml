@@ -401,7 +401,7 @@ class MLAlertSystem:
 
         embed = {
             "title":       f"{day_emoji} Rapport quotidien — {datetime.now().strftime('%d/%m/%Y')}",
-            "description": f"Performance du portefeuille ML",
+            "description": "Performance du portefeuille ML",
             "color":       color,
             "fields":      fields,
             "footer":      {"text": f"ML Bot • {_now_str()}"},

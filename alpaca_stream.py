@@ -25,7 +25,6 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -234,7 +233,11 @@ def _stream_worker(tickers: list[str]) -> None:
 
             # Chien de garde : alpaca-py ne sort JAMAIS de run() sur un échec
             # d'auth (boucle chaude interne) → on coupe nous-mêmes après N échecs.
-            def _watchdog():
+            # Liaison EXPLICITE des variables de boucle (défauts d'argument) :
+            # sinon un vieux watchdog encore vivant verrait les variables de
+            # l'itération suivante et pourrait couper le NOUVEAU stream.
+            def _watchdog(stream_done=stream_done,
+                          auth_fails_before=auth_fails_before, stream=stream):
                 while not stream_done.wait(timeout=1.0):
                     if _ws_fail_count["n"] - auth_fails_before >= _MAX_AUTH_FAILS:
                         try:
@@ -292,7 +295,9 @@ def start(tickers: list[str]) -> bool:
         return True   # déjà actif
 
     try:
-        from alpaca.data.live import StockDataStream   # vérif import
+        import importlib.util
+        if importlib.util.find_spec("alpaca.data.live") is None:
+            raise ImportError("alpaca.data.live absent")
     except ImportError:
         log.warning("[alpaca_stream] alpaca-py non installé (pip install alpaca-py)")
         return False
