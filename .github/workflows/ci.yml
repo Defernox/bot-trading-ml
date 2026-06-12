@@ -1,0 +1,33 @@
+# CI market_agent — ruff + 350 tests à chaque push (double sécurité du hook local)
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Installer les dépendances
+        run: pip install -r requirements.txt
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Tests (pytest)
+        env:
+          # Clés factices : les tests sont mockés, mais les modules lisent
+          # l'environnement à l'import (dégradation propre sans clé réelle)
+          PYTHONUTF8: "1"
+          TZ: "Europe/Paris"
+        run: pytest tests -q

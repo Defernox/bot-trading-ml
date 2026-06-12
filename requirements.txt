@@ -21,9 +21,9 @@ pyarrow>=14.0.0         # Sérialisation Parquet (cache)
 numpy>=1.26.0
 
 # ============================================================
-# Module ML — feature_engineering.py (prochain)
+# Module ML — feature_engineering.py
 # ============================================================
-pandas-ta>=0.3.14b       # Indicateurs techniques (TA sans dépendance C++)
+ta>=0.11.0               # Indicateurs techniques (pandas-ta INCOMPATIBLE py3.14)
 
 # ============================================================
 # Module ML — ml_model.py (à venir)
@@ -50,7 +50,9 @@ psutil>=5.9.0           # Monitoring des processus système
 websocket-client>=1.7.0 # Dépendance WebSocket
 
 # ============================================================
-# Tests
+# Tests / qualité
 # ============================================================
 pytest>=7.4.0
 pytest-mock>=3.12.0
+ruff>=0.15.0
+matplotlib>=3.8.0        # rapports backtest momentum
