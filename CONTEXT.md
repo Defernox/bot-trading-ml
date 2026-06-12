@@ -192,20 +192,19 @@ tests/  (252 tests)
   avant les features macro étaient fillna(0). NAPM retiré (série discontinuée sur FRED).
 - app.py : port configurable (--port / PORT / DASHBOARD_PORT, défaut 8000).
 
-## Notifications Discord — anti-spam (11/06/2026)
-- **Constat** : ~40 alertes/jour, dominées par PRIX « BAISSE » (1 embed/ticker quand tout
-  le marché baissait) et TECHNIQUE (MACD/Bollinger quotidiens sur 34 tickers).
-- **`config.NOTIFY`** pilote ce qui part sur Discord (alerts.db/dashboard reçoit TOUT) :
-  - Filtre de marché (main.run_fast_checks) : alerte PRIX seulement si
-    |ticker% − SPY%| ≥ 2 pts OU |ticker%| ≥ 4 %. |SPY| ≥ 1.5 % → UNE alerte MARCHE
-    globale (dedup/jour/direction) au lieu de 25 alertes individuelles.
-  - TECHNIQUE : whitelist Discord = GOLDEN/DEATH_CROSS + RSI extrêmes ;
-    MACD/Bollinger → dashboard uniquement (persistés + mark_sent, jamais renvoyés).
-  - Digest (discord_alert.send_alerts) : 1 embed groupé par catégorie (_price_digest
-    hausses/baisses triées, _technical_digest par type, _volume/_insider_digest) ;
-    CLUSTER/VIX/MARCHE/concentration restent unitaires. Que du mineur → AUCUN envoi.
-- price_monitor.get_pct_change(t) : variation sans seuil (référence SPY).
-- Tests : tests/test_discord_digest.py. ⚠️ Redémarrer le stack pour appliquer.
+## Notifications Discord — modèle « calme » (refonte 12/06/2026)
+- **Principe** : push immédiat UNIQUEMENT pour l'actionnable (`notify.push_types` dans
+  config.yaml : ML, MOMENTUM, IBKR, WHALE, MARCHE, CLUSTER, VIX, RESUME). PRIX/VOLUME/
+  TECHNIQUE/INSIDER ne poussent JAMAIS → alerts.db (dashboard) + résumé du soir.
+  Gating central : `discord_alert._push_allowed()` (send_custom_alert + send_alerts).
+- **Résumé journalier** (`daily_summary.py`, accroché dans la boucle main.py) : UN message
+  ~16h10 ET (tampon `data/last_summary.txt`, week-ends exclus) — marché SPY/QQQ/VIX +
+  régime tendance, portefeuille Alpaca+IBKR (P&L jour, top positions), ordres ML exécutés
+  (signaux non tradés juste comptés), activité watchlist agrégée depuis alerts.db.
+  Test manuel : `daily_summary.py --print` (dry) / `--force` (envoi immédiat).
+- Filtre de marché conservé (main.run_fast_checks) : alerte PRIX si |ticker%−SPY%| ≥ 2 pts
+  ou |%| ≥ 4 % ; |SPY| ≥ 1.5 % → UNE alerte MARCHE. `price_monitor.get_pct_change(t)`.
+- Tests : test_discord_digest.py + test_daily_summary.py. ⚠️ Redémarrer le stack pour appliquer.
 
 ## Fonctionnalités
 - **Infra clés API** (api_keys.py) : 12 intégrations, `status()` n'expose jamais les valeurs.
