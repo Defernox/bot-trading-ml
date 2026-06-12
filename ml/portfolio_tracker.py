@@ -441,10 +441,8 @@ new Chart(document.getElementById('c4'), {{
         return []
 
     def _save_snapshots(self) -> None:
-        SNAPSHOT_FILE.write_text(
-            json.dumps(self.snapshots[-365:], indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        from safe_json import dump_atomic
+        dump_atomic(SNAPSHOT_FILE, self.snapshots[-365:], indent=2)
 
 
 # ── Point d'entrée ─────────────────────────────────────────────────────────────

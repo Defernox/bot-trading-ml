@@ -68,8 +68,8 @@ class PaperTrader:
                 "last_run": None}
 
     def _save_state(self, state: dict) -> None:
-        self.state_path.write_text(
-            json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+        from safe_json import dump_atomic
+        dump_atomic(self.state_path, state, indent=2)
 
     def _journal(self, **row) -> None:
         fields = ["date", "action", "ticker", "setup", "shares", "price",

@@ -129,8 +129,8 @@ def load_config() -> dict:
 
 
 def save_config(cfg: dict):
-    with open(USER_CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
+    from safe_json import dump_atomic
+    dump_atomic(USER_CONFIG_FILE, cfg, indent=2)
 
 
 # ── Routes principales ───────────────────────────────────────
@@ -429,11 +429,19 @@ async def get_trading_orders():
 
 @app.post("/api/trading/toggle")
 async def toggle_auto_trade(request: Request):
-    from trading_engine import is_auto_trade_enabled, set_auto_trade
+    # Le système à RÈGLES (trading_engine.auto_execute) est retiré : seul le
+    # bot ML trade. Ce toggle l'activait par accident → activation refusée.
+    from trading_engine import set_auto_trade
     body    = await request.json()
-    enabled = body.get("enabled", not is_auto_trade_enabled())
-    set_auto_trade(enabled)
-    return {"auto_trade_enabled": enabled}
+    enabled = bool(body.get("enabled"))
+    if enabled:
+        return JSONResponse(
+            {"auto_trade_enabled": False,
+             "error": "Système à règles retiré — seul le bot ML trade. "
+                      "Activation impossible depuis le dashboard."},
+            status_code=410)
+    set_auto_trade(False)
+    return {"auto_trade_enabled": False}
 
 
 # ── Constantes chemins ───────────────────────────────────────
@@ -748,11 +756,17 @@ async def get_auto_trade_status():
 
 @app.post("/api/trading/auto-trade")
 async def set_auto_trade_endpoint(request: Request):
+    # Système à règles retiré (voir /api/trading/toggle) : activation refusée.
     from trading_engine import set_auto_trade
     body    = await request.json()
     enabled = bool(body.get("enabled", False))
-    set_auto_trade(enabled)
-    return {"auto_trade_enabled": enabled}
+    if enabled:
+        return JSONResponse(
+            {"auto_trade_enabled": False,
+             "error": "Système à règles retiré — seul le bot ML trade."},
+            status_code=410)
+    set_auto_trade(False)
+    return {"auto_trade_enabled": False}
 
 
 @app.post("/api/trading/order")

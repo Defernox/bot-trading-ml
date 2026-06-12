@@ -216,7 +216,8 @@ def _load_snapshots() -> dict:
 
 def _save_snapshots(data: dict) -> None:
     try:
-        SNAPSHOT_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        from safe_json import dump_atomic
+        dump_atomic(SNAPSHOT_FILE, data, indent=1)
     except Exception as e:
         log.warning("Sauvegarde snapshots échouée : %s", e)
 

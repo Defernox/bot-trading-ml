@@ -331,8 +331,9 @@ def is_auto_trade_enabled() -> bool:
 
 
 def set_auto_trade(enabled: bool):
-    with open(AUTO_TRADE_FILE, "w") as f:
-        json.dump({"enabled": enabled, "updated": datetime.now().isoformat()}, f)
+    from safe_json import dump_atomic
+    dump_atomic(AUTO_TRADE_FILE,
+                {"enabled": enabled, "updated": datetime.now().isoformat()})
 
 
 def log_trade(ticker: str, side: str, notional: float, score: int, order: dict, ia_reason: str = ""):
@@ -350,8 +351,8 @@ def log_trade(ticker: str, side: str, notional: float, score: int, order: dict, 
         "mode":      ALPACA_MODE,
         "ia_reason": ia_reason,
     })
-    with open(TRADE_LOG_FILE, "w") as f:
-        json.dump(logs[:100], f, indent=2)  # garder les 100 derniers
+    from safe_json import dump_atomic
+    dump_atomic(TRADE_LOG_FILE, logs[:100], indent=2)  # garder les 100 derniers
 
 
 def auto_execute(alerts: list[dict]) -> list[dict]:

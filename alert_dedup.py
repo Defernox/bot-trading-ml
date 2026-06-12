@@ -38,9 +38,9 @@ def _get_state() -> dict:
 
 
 def _save_state() -> None:
-    """Persiste l'état courant sur disque."""
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump({"date": _mem["date"], "hashes": list(_mem["hashes"])}, f)
+    """Persiste l'état courant sur disque (écriture atomique)."""
+    from safe_json import dump_atomic
+    dump_atomic(STATE_FILE, {"date": _mem["date"], "hashes": list(_mem["hashes"])})
 
 
 def _make_hash(alert: dict) -> str:

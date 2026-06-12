@@ -37,10 +37,8 @@ def _log_ml_signal(entry: dict) -> None:
             except Exception:
                 history = []
         history.insert(0, entry)
-        _ML_SIGNAL_LOG.write_text(
-            json.dumps(history[:200], ensure_ascii=False),
-            encoding="utf-8",
-        )
+        from safe_json import dump_atomic
+        dump_atomic(_ML_SIGNAL_LOG, history[:200])
     except Exception as e:
         log.warning(f"[ML SIGNAL LOG] {e}")
 

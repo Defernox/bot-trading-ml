@@ -823,13 +823,9 @@ input[type="range"]::-webkit-slider-thumb {
   <div class="page-header">
     <span class="page-title">Trading</span>
     <div class="page-actions">
-      <div class="toggle-wrap">
-        <span class="toggle-label">AUTO-TRADE</span>
-        <label class="toggle">
-          <input type="checkbox" id="auto-trade-toggle" onchange="toggleAutoTrade(this.checked)">
-          <span class="toggle-slider"></span>
-        </label>
-        <span class="txt-mono txt-sm" id="auto-trade-status" style="color:var(--text-3)">DÉSACTIVÉ</span>
+      <div class="toggle-wrap" title="Le système à règles est retiré — seul le bot ML passe des ordres (voir page ML Signals)">
+        <span class="toggle-label">TRADING</span>
+        <span class="txt-mono txt-sm" id="auto-trade-status" style="color:var(--green)">BOT ML SEUL</span>
       </div>
       <button class="btn-t btn-amber" onclick="loadTrading()"><i class="bi bi-arrow-clockwise"></i> Refresh</button>
     </div>
@@ -1583,10 +1579,11 @@ function renderMLSignals() {
 // ══════════════════════════════════════════════════════════════
 async function loadTrading() {
   try {
+    // Système à règles retiré : seul le bot ML trade. Si l'ancien flag
+    // auto_trade.json est encore actif, on l'affiche en alerte.
     const d = await fetch('/api/trading/status').then(r => r.json());
-    const tog = document.getElementById('auto-trade-toggle'); const sta = document.getElementById('auto-trade-status');
-    if (tog) tog.checked = d.auto_trade_enabled;
-    if (sta) { sta.textContent = d.auto_trade_enabled?'ACTIVÉ':'DÉSACTIVÉ'; sta.style.color = d.auto_trade_enabled?'var(--green)':'var(--text-3)'; }
+    const sta = document.getElementById('auto-trade-status');
+    if (sta && d.auto_trade_enabled) { sta.textContent = '⚠ RÈGLES ACTIVES (à désactiver)'; sta.style.color = 'var(--red)'; }
   } catch {}
   try {
     const d = await fetch('/api/portfolio/summary').then(r => r.json());
@@ -1618,13 +1615,8 @@ async function loadTrading() {
   } catch {}
   loadTradeLog();
 }
-async function toggleAutoTrade(val) {
-  try {
-    const d = await fetch('/api/trading/auto-trade',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:val})}).then(r=>r.json());
-    const sta = document.getElementById('auto-trade-status');
-    if (sta) { sta.textContent=d.auto_trade_enabled?'ACTIVÉ':'DÉSACTIVÉ'; sta.style.color=d.auto_trade_enabled?'var(--green)':'var(--text-3)'; }
-  } catch {}
-}
+// toggleAutoTrade supprimé : le système à règles est retiré (seul le bot ML
+// trade) ; les endpoints refusent désormais toute activation (HTTP 410).
 async function placeOrder(side) {
   const ticker=document.getElementById('order-ticker').value.toUpperCase().trim();
   const qty=parseInt(document.getElementById('order-qty').value);

@@ -86,7 +86,11 @@ def run_fast_checks() -> list[dict]:
     for ticker in STOCKS:
         print(f"  {ticker:<8}", end="", flush=True)
 
-        # Finnhub — rate-limited (60 req/min → 1s/appel)
+        # Le sleep ne sert qu'au rate-limit Finnhub (60 req/min). Si le prix
+        # vient du WebSocket Alpaca (~30 symboles), aucun appel REST n'a lieu
+        # → pas d'attente. Passage ~5s au lieu de ~40s quand le stream est actif.
+        streamed = alpaca_stream.get_price(ticker) is not None
+
         price = check_price_change(ticker)
         if price and not already_sent(price):
             price_alerts.append(price)
@@ -99,7 +103,8 @@ def run_fast_checks() -> list[dict]:
             print(f" | VOL {volume['volume_ratio']}x", end="")
 
         print()
-        time.sleep(1.0)   # Finnhub : max 60 req/min
+        if not streamed:
+            time.sleep(1.0)   # Finnhub : max 60 req/min
 
     # ── Filtre de marché : ne garder que les titres qui se DISTINGUENT ──
     # Quand tout le marché baisse de 2 %, 25 alertes "BAISSE" individuelles
