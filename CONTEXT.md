@@ -54,6 +54,12 @@ start.py : PYTHONUTF8=1 aux enfants + garde anti-boucle-de-crash (5 relances/2mi
   `log_setup.py` (logs/<process>.log rotatifs — branché main/start/dashboard, erreurs en
   log.exception) ; `requirements.lock` (78 paquets épinglés).
   ⚠️ JAMAIS de regex PowerShell sur les .py (casse l'UTF-8) — outil Edit uniquement.
+- **Lot B (12/06)** : dashboard découpé — app.py (120 l., composition) + services.py (caches
+  SWR + producteurs) + routers/{market,alerts,trading,ml,system}.py ; index.html 1836→570 l.,
+  CSS/JS extraits vers dashboard/static/ (cache navigateur, versioning ?v=mtime).
+- **Lot C (12/06)** : ruff (pyproject.toml, E9/F/B/PLE) + hook .git/hooks/pre-commit
+  (ruff+pytest avant chaque commit, bypass --no-verify) ; race _watchdog alpaca_stream
+  corrigée (liaison explicite) ; constants.py (types alerte, statuts ML).
 
 ## Structure fichiers
 ```
