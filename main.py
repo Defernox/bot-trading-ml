@@ -296,6 +296,13 @@ def main():
             except Exception as e:
                 print(f"  [ERREUR] Slow checks : {e} — réessai dans 60 min")
 
+        # ── Résumé journalier (1×/jour après la clôture US, tampon interne) ─
+        try:
+            import daily_summary
+            daily_summary.maybe_send()
+        except Exception as e:
+            print(f"  [ERREUR] Résumé journalier : {e}")
+
         # ── Suivi whales (13F SEC) : une fois par jour, en arrière-plan ────
         today_str = datetime.now().strftime("%Y-%m-%d")
         if last_whale_scan_date != today_str:

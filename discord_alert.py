@@ -53,6 +53,22 @@ _HEX_TO_INT = {
 }
 
 
+def _push_allowed(alert_type: str) -> bool:
+    """
+    Modèle « calme » : seuls les types de config notify.push_types poussent
+    sur Discord immédiatement. Le reste est persisté (dashboard + résumé du
+    soir). Config absente → on pousse tout (comportement historique).
+    """
+    try:
+        from config import NOTIFY
+        push_types = NOTIFY.get("push_types")
+    except Exception:
+        return True
+    if not push_types:
+        return True
+    return alert_type.upper() in {str(t).upper() for t in push_types}
+
+
 def send_custom_alert(
     alert_type: str,
     title: str,
@@ -96,7 +112,9 @@ def send_custom_alert(
         embed["fields"] = fields
     embed["footer"] = {"text": f"Market Agent — {alert_type} | Pas un conseil financier"}
 
-    ok = _post([embed])
+    # Push immédiat seulement pour les types actionnables (notify.push_types) ;
+    # sinon l'alerte vit sur le dashboard + dans le résumé journalier.
+    ok = _post([embed]) if _push_allowed(alert_type) else True
 
     if persist:
         try:
@@ -353,52 +371,26 @@ def send_alerts(
     technical_alerts = technical_alerts or []
     cluster_alerts   = cluster_alerts or []
 
-    # ── Tri Discord vs dashboard (config.NOTIFY) ─────────────
-    # Les signaux techniques mineurs (MACD/Bollinger quotidiens) restent en
-    # base pour le dashboard mais ne partent PAS sur Discord.
-    try:
-        from config import NOTIFY
-    except Exception:
-        NOTIFY = {"digest": False, "technical_discord": None}
-    tech_whitelist = NOTIFY.get("technical_discord")
-    tech_discord = ([a for a in technical_alerts if a.get("type") in set(tech_whitelist)]
-                    if tech_whitelist is not None else list(technical_alerts))
-    n_muted = len(technical_alerts) - len(tech_discord)
+    # ── Modèle « calme » ─────────────────────────────────────
+    # Push immédiat : VIX (rare, régime) et CLUSTER insiders (rare, fort).
+    # PRIX / VOLUME / TECHNIQUE / INSIDER / concentration : persistés pour le
+    # dashboard et repris dans le RÉSUMÉ JOURNALIER de clôture — zéro push.
+    push_vix     = [a for a in vix_alerts if _push_allowed("VIX")]
+    push_cluster = [a for a in cluster_alerts if _push_allowed("CLUSTER")]
+    total_push   = len(push_vix) + len(push_cluster)
+    n_summary    = sum(len(x) for x in [price_alerts, volume_alerts,
+                                        insider_alerts, technical_alerts]) \
+        + (1 if concentration else 0)
 
-    total = sum(len(x) for x in [
-        price_alerts, volume_alerts, insider_alerts,
-        vix_alerts, tech_discord, cluster_alerts,
-    ]) + (1 if concentration else 0)
-
-    header = _regime_header(vix_data, timestamp, total)
-    if n_muted:
-        header["description"] += f"\n*+ {n_muted} signal(aux) mineur(s) sur le dashboard*"
-
-    if NOTIFY.get("digest", False):
-        # 1 embed groupé par catégorie — les événements rares restent unitaires
+    embeds = []
+    if total_push:
+        header = _regime_header(vix_data, timestamp, total_push)
+        if n_summary:
+            header["description"] += \
+                f"\n*+ {n_summary} signal(aux) dans le résumé de clôture*"
         embeds = [header]
-        embeds += [_vix_embed(a) for a in vix_alerts]
-        if price_alerts:
-            embeds.append(_price_digest(price_alerts))
-        if volume_alerts:
-            embeds.append(_volume_digest(volume_alerts))
-        embeds += [_cluster_embed(a) for a in cluster_alerts]
-        if insider_alerts:
-            embeds.append(_insider_digest(insider_alerts))
-        if tech_discord:
-            embeds.append(_technical_digest(tech_discord))
-        if concentration:
-            embeds.append(_concentration_embed(concentration))
-    else:
-        embeds = [header]
-        embeds += [_vix_embed(a)          for a in vix_alerts]
-        embeds += [_price_embed(a)        for a in price_alerts]
-        embeds += [_volume_embed(a)       for a in volume_alerts]
-        embeds += [_cluster_embed(a)      for a in cluster_alerts]
-        embeds += [_insider_embed(a)      for a in insider_alerts]
-        embeds += [_technical_embed(a)    for a in tech_discord]
-        if concentration:
-            embeds.append(_concentration_embed(concentration))
+        embeds += [_vix_embed(a) for a in push_vix]
+        embeds += [_cluster_embed(a) for a in push_cluster]
 
     # ── Sauvegarde locale (un seul I/O pour toutes les alertes) ─
     now_str = datetime.now().isoformat(timespec="seconds")
@@ -454,8 +446,8 @@ def send_alerts(
     if batch:
         _log_alerts_batch(batch)
 
-    # Rien d'important pour Discord (que des signaux mineurs) → pas d'envoi,
-    # mais succès quand même : les alertes sont en base et marquées envoyées.
-    if total == 0:
+    # Rien d'actionnable → pas de push (les alertes sont en base, marquées
+    # envoyées, et seront reprises dans le résumé journalier).
+    if total_push == 0:
         return True
     return _post(embeds)

@@ -165,13 +165,25 @@ thresholds:
   rsi_overbought: 70
   concentration_spread: 5
 
-# Notifications Discord — anti-spam (tout reste dans alerts.db/dashboard)
+# Notifications Discord — modèle « calme » (refonte 12/06/2026)
+# PRINCIPE : push immédiat UNIQUEMENT pour l'actionnable (ordres, stops,
+# régime, kill-switch, IBKR, clusters insiders, whales, VIX, marché global).
+# TOUT le reste (prix, volumes, signaux techniques, insiders unitaires) va
+# dans alerts.db (dashboard) et dans le RÉSUMÉ JOURNALIER de clôture.
 notify:
-  price_rel_market_pct: 2.0     # |ticker% − SPY%| ≥ 2 pts
+  # Types d'alerte autorisés à pousser sur Discord immédiatement.
+  # PRIX / VOLUME / TECHNIQUE / INSIDER absents = résumé du soir uniquement.
+  push_types: [ML, MOMENTUM, IBKR, WHALE, MARCHE, CLUSTER, VIX, RESUME]
+
+  # Filtres de pertinence (évitent aussi de polluer le résumé)
+  price_rel_market_pct: 2.0     # alerte PRIX si |ticker% − SPY%| ≥ 2 pts
   price_abs_pct: 4.0            # ...ou mouvement absolu ≥ 4 %
   market_move_pct: 1.5          # |SPY| ≥ 1.5 % → UNE alerte MARCHE globale
-  technical_discord: [GOLDEN_CROSS, DEATH_CROSS, RSI_OVERSOLD, RSI_OVERBOUGHT]
-  digest: true                  # embeds groupés par catégorie
+
+  # Résumé journalier à la clôture US (16h00 ET = 22h00 Paris l'été)
+  daily_summary:
+    enabled: true
+    after_close_minutes: 10     # envoi ~16h10 ET, le temps que tout se fige
 
 surveillance:
   insider_lookback_days: 3
