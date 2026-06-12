@@ -56,6 +56,30 @@ class TestGetRegime:
         assert r["size_mult"] == 0.0
 
 
+class TestTrendFilter:
+    """get_regime() sans vix → régime tendance+VIX (momentum), repli VIX-seul."""
+
+    def test_trend_riskoff_maps_to_crise(self):
+        with patch("ml.market_regime._trend_regime",
+                   return_value={"regime": "RISK_OFF", "vix": 19.0}):
+            r = market_regime.get_regime()
+        assert r["regime"] == "crise" and r["allow_new"] is False
+        assert "RISK_OFF" in r["source"]
+
+    def test_explicit_vix_ignores_trend(self):
+        # vix explicite (tests/simulation) → jamais d'appel réseau tendance
+        with patch("ml.market_regime._trend_regime") as t:
+            r = market_regime.get_regime(vix=15.0)
+        t.assert_not_called()
+        assert r["regime"] == "normal" and r["source"] == "vix_only"
+
+    def test_fallback_vix_only_when_trend_unavailable(self):
+        with patch("ml.market_regime._trend_regime", return_value=None), \
+             patch("ml.market_regime.get_vix", return_value=23.0):
+            r = market_regime.get_regime()
+        assert r["regime"] == "stress" and r["source"] == "vix_only"
+
+
 # ── DCA passif ───────────────────────────────────────────────────────────────
 
 from ml_bot import MLBot   # noqa: E402

@@ -1,124 +1,46 @@
-# ============================================================
-# WATCHLISTS PAR SECTEUR
-# ============================================================
-WATCHLISTS = {
-    "tech_ia": [
-        "NVDA",   # Nvidia — leader puces IA
-        "MSFT",   # Microsoft — Azure + OpenAI
-        "GOOGL",  # Alphabet — Gemini + Cloud
-        "AMZN",   # Amazon — AWS
-        "META",   # Meta — LLMs
-        "AAPL",   # Apple
-        "TSLA",   # Tesla — FSD + Optimus
-        "AMD",    # AMD — GPUs
-        "AVGO",   # Broadcom — networking IA
-    ],
-    "semis": [
-        "ASML",   # Monopole EUV (Nasdaq)
-        "TSM",    # TSMC — fondeur 2nm (NYSE ADR)
-        "AMAT",   # Applied Materials
-        "LRCX",   # Lam Research
-        "KLAC",   # KLA Corporation
-    ],
-    "defense": [
-        "LMT",    # Lockheed Martin
-        "RTX",    # Raytheon Technologies
-        "NOC",    # Northrop Grumman
-        "HII",    # Huntington Ingalls
-    ],
-    "matieres_premieres": [
-        "CCJ",    # Cameco — uranium
-        "FCX",    # Freeport-McMoRan — cuivre
-        "ALB",    # Albemarle — lithium
-        "RIO",    # Rio Tinto (NYSE ADR)
-        "BHP",    # BHP Group (NYSE ADR)
-        "MP",     # MP Materials — terres rares
-    ],
-    "energie_ia": [
-        "VRT",    # Vertiv — refroidissement data centers
-        "ETN",    # Eaton — power management
-        "CEG",    # Constellation Energy — nucleaire
-        "VST",    # Vistra — electricite
-        "NEE",    # NextEra Energy
-        "GEV",    # GE Vernova
-    ],
-    "indices_etf": [
-        "SPY",    # S&P 500 (pondere par capi)
-        "RSP",    # S&P 500 equipondere (signal concentration)
-        "QQQ",    # Nasdaq 100
-        "BRK-B",  # Berkshire — indicateur cash Buffett
-    ],
-}
+"""
+config.py — API Python de la configuration.
+
+SOURCE DE VÉRITÉ UNIQUE : config/config.yaml (sections watchlists, thresholds,
+notify, etf_no_insider, surveillance — migrées le 12/06/2026).
+Ce module ne fait que charger le YAML et exposer les mêmes noms qu'avant :
+
+    from config import WATCHLISTS, STOCKS, THRESHOLDS, NOTIFY, ...
+
+Échec de chargement → exception immédiate et explicite (fail fast : un bot de
+trading ne doit jamais démarrer avec une config partielle ou devinée).
+"""
+
+from pathlib import Path
+
+import yaml
+
+_CFG_PATH = Path(__file__).parent / "config" / "config.yaml"
+
+try:
+    _cfg = yaml.safe_load(_CFG_PATH.read_text(encoding="utf-8"))
+except Exception as e:
+    raise RuntimeError(f"config/config.yaml illisible : {e}") from e
+
+_MISSING = [k for k in ("watchlists", "thresholds", "notify",
+                        "etf_no_insider", "surveillance") if k not in _cfg]
+if _MISSING:
+    raise RuntimeError(f"config/config.yaml : sections manquantes {_MISSING}")
+
+# ── Watchlists par secteur ───────────────────────────────────
+WATCHLISTS: dict[str, list[str]] = {k: list(v) for k, v in _cfg["watchlists"].items()}
 
 # Liste plate pour monitoring prix/volume/technique
-STOCKS = [ticker for tickers in WATCHLISTS.values() for ticker in tickers]
+STOCKS: list[str] = [t for tickers in WATCHLISTS.values() for t in tickers]
 
 # Tickers sans insiders (ETFs et indices)
-ETF_NO_INSIDER = {
-    "SPY", "QQQ", "RSP", "IWM", "DIA",
-    "VTI", "VOO", "GLD", "SLV", "GEV",
-}
+ETF_NO_INSIDER: set[str] = set(_cfg["etf_no_insider"])
 
-# ============================================================
-# SEUILS D'ALERTE
-# ============================================================
-THRESHOLDS = {
-    # --- Prix ---
-    "price_change_pct": 2.0,        # % variation significative
-    "price_change_small": 3.0,
+# ── Seuils d'alerte ──────────────────────────────────────────
+THRESHOLDS: dict = dict(_cfg["thresholds"])
 
-    # --- Volume ---
-    "volume_multiplier": 2.0,       # Volume 2x la moyenne 20j
+# ── Notifications Discord (anti-spam) ────────────────────────
+NOTIFY: dict = dict(_cfg["notify"])
 
-    # --- Insiders individuels ---
-    "min_insider_value": 50_000,    # Transactions > 50k$
-
-    # --- Cluster insiders ---
-    "insider_cluster_min": 2,
-    "insider_cluster_days": 30,
-
-    # --- VIX ---
-    "vix_low": 15,                  # Marché complaisant
-    "vix_stress": 20,               # Zone de stress
-    "vix_panic": 30,                # Panique — opportunité contrarian
-    "vix_crash": 40,                # Crash
-    "vix_spike_pct": 10,            # Spike brutal +10%
-
-    # --- RSI ---
-    "rsi_oversold": 30,             # Survente classique
-    "rsi_overbought": 70,           # Surachat classique
-
-    # --- Concentration marché ---
-    "concentration_spread": 5,
-}
-
-# ============================================================
-# NOTIFICATIONS DISCORD — réduction du bruit (11/06/2026)
-# Tout reste enregistré dans alerts.db (dashboard) ; ces réglages ne
-# concernent QUE ce qui part sur Discord.
-# ============================================================
-NOTIFY = {
-    # --- PRIX : ne notifier que ce qui se DISTINGUE du marché ---
-    "price_rel_market_pct": 2.0,   # |variation ticker − variation SPY| ≥ 2 pts
-    "price_abs_pct": 4.0,          # ...ou mouvement absolu ≥ 4 %
-    "market_move_pct": 1.5,        # |SPY| ≥ 1.5 % → UNE alerte MARCHE globale
-                                   # (au lieu de 25 alertes tickers individuelles)
-
-    # --- TECHNIQUE : seuls ces signaux partent sur Discord ---
-    # (MACD/Bollinger quotidiens = bruit → dashboard uniquement)
-    "technical_discord": ["GOLDEN_CROSS", "DEATH_CROSS",
-                          "RSI_OVERSOLD", "RSI_OVERBOUGHT"],
-
-    # --- Digest : embeds groupés par catégorie (1 embed = N tickers) ---
-    "digest": True,
-}
-
-# ============================================================
-# PARAMETRES GENERAUX
-# ============================================================
-
-# Mode continu — voir main.py
-# La vérification temps réel tourne à chaque passage (~35s/34 stocks)
-# La vérification journalière se déclenche toutes les 60 min max
-
-INSIDER_LOOKBACK_DAYS = 3
+# ── Paramètres généraux ──────────────────────────────────────
+INSIDER_LOOKBACK_DAYS: int = int(_cfg["surveillance"]["insider_lookback_days"])

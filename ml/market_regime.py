@@ -84,22 +84,69 @@ def classify(vix: Optional[float], cfg: Optional[dict] = None) -> str:
     return "normal"
 
 
+_TREND_CACHE_TTL = 600.0   # même logique que le VIX : 10 min suffisent
+_trend_cache: dict = {"value": None, "ts": 0.0}
+
+# Régime momentum (tendance SPX + VIX + hystérésis 3 j) → régime ml_bot
+_TREND_MAP = {"BULL": "normal", "NEUTRE": "stress", "RISK_OFF": "crise"}
+
+
+def _trend_regime() -> Optional[dict]:
+    """
+    Régime « tendance » via momentum.regime (Close/SMA200, SMA50/200, VIX,
+    hystérésis 3 j — validé par walk-forward 2015-2026). None si indisponible
+    ou désactivé (regime.use_trend_filter: false) → repli VIX-seul.
+    """
+    cfg = _load_cfg()
+    if not cfg.get("use_trend_filter", True):
+        return None
+    now = time.monotonic()
+    if _trend_cache["value"] is not None and now - _trend_cache["ts"] < _TREND_CACHE_TTL:
+        return _trend_cache["value"]
+    try:
+        from momentum.cfg import load_config as _mom_cfg
+        from momentum.regime import current_regime
+        reg = current_regime(_mom_cfg())
+        if reg.get("regime") not in _TREND_MAP:
+            return None
+        _trend_cache.update(value=reg, ts=now)
+        return reg
+    except Exception as e:
+        log.debug(f"Filtre tendance indisponible ({e}) → VIX seul")
+        return None
+
+
 def get_regime(vix: Optional[float] = None) -> dict:
     """
     Régime courant + paramètres de prudence à appliquer par le bot.
       prob_bonus : à AJOUTER au seuil de probabilité minimal
       size_mult  : multiplicateur du capital passé au sizing
       allow_new  : False = aucune nouvelle entrée (crise)
+
+    vix explicite → classification VIX-seul (déterministe, tests/simulation).
+    Sans argument → régime TENDANCE+VIX de momentum.regime (BULL→normal,
+    NEUTRE→stress, RISK_OFF→crise), repli VIX-seul si indisponible.
     """
     cfg = _load_cfg()
-    v = vix if vix is not None else get_vix()
-    regime = classify(v, cfg)
+    source = "vix_only"
+    if vix is not None:
+        v = vix
+        regime = classify(v, cfg)
+    else:
+        trend = _trend_regime()
+        if trend is not None:
+            v = trend.get("vix") or get_vix()
+            regime = _TREND_MAP[trend["regime"]]
+            source = f"trend+vix ({trend['regime']})"
+        else:
+            v = get_vix()
+            regime = classify(v, cfg)
     params = {
         "normal": {"prob_bonus": 0.0,                      "size_mult": 1.0,                      "allow_new": True},
         "stress": {"prob_bonus": cfg["stress_prob_bonus"], "size_mult": cfg["stress_size_mult"], "allow_new": True},
         "crise":  {"prob_bonus": 1.0,                      "size_mult": 0.0,                      "allow_new": False},
     }[regime]
-    return {"vix": v, "regime": regime, **params}
+    return {"vix": v, "regime": regime, "source": source, **params}
 
 
 if __name__ == "__main__":

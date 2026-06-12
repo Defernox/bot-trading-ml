@@ -90,6 +90,9 @@ regime:
   vix_crise:         28      # VIX ≥ 28 → aucune nouvelle entrée (stops seulement)
   stress_prob_bonus: 0.05    # +5 pts sur le seuil de probabilité en stress
   stress_size_mult:  0.60    # tailles à 60% en stress
+  use_trend_filter:  true    # get_regime() sans vix → régime TENDANCE+VIX de
+                             # momentum/regime.py (SMA50/200 SPX + hystérésis,
+                             # validé walk-forward) ; false = VIX seul
 
 # ── DCA poche passive (rééquilibrage automatique) ───────────
 dca:
@@ -126,3 +129,49 @@ logging:
   dir:   "logs"
   max_bytes:    10485760   # 10 MB
   backup_count: 5
+
+# ════════════════════════════════════════════════════════════
+# SURVEILLANCE (main.py et monitors) — migré de config.py le 12/06/2026.
+# config.py reste l'API Python (`from config import THRESHOLDS`...) mais
+# lit désormais TOUT ici : source de vérité unique.
+# ════════════════════════════════════════════════════════════
+
+# Watchlists par secteur (main.py surveille l'union = STOCKS)
+watchlists:
+  tech_ia:    [NVDA, MSFT, GOOGL, AMZN, META, AAPL, TSLA, AMD, AVGO]
+  semis:      [ASML, TSM, AMAT, LRCX, KLAC]
+  defense:    [LMT, RTX, NOC, HII]
+  matieres_premieres: [CCJ, FCX, ALB, RIO, BHP, MP]
+  energie_ia: [VRT, ETN, CEG, VST, NEE, GEV]
+  indices_etf: [SPY, RSP, QQQ, BRK-B]
+
+# Tickers sans insiders (ETFs et indices)
+etf_no_insider: [SPY, QQQ, RSP, IWM, DIA, VTI, VOO, GLD, SLV, GEV]
+
+# Seuils d'alerte
+thresholds:
+  price_change_pct:    2.0      # % variation significative
+  price_change_small:  3.0
+  volume_multiplier:   2.0      # volume 2x la moyenne 20j
+  min_insider_value:   50000    # transactions > 50k$
+  insider_cluster_min: 2
+  insider_cluster_days: 30
+  vix_low:    15
+  vix_stress: 20
+  vix_panic:  30
+  vix_crash:  40
+  vix_spike_pct: 10
+  rsi_oversold:   30
+  rsi_overbought: 70
+  concentration_spread: 5
+
+# Notifications Discord — anti-spam (tout reste dans alerts.db/dashboard)
+notify:
+  price_rel_market_pct: 2.0     # |ticker% − SPY%| ≥ 2 pts
+  price_abs_pct: 4.0            # ...ou mouvement absolu ≥ 4 %
+  market_move_pct: 1.5          # |SPY| ≥ 1.5 % → UNE alerte MARCHE globale
+  technical_discord: [GOLDEN_CROSS, DEATH_CROSS, RSI_OVERSOLD, RSI_OVERBOUGHT]
+  digest: true                  # embeds groupés par catégorie
+
+surveillance:
+  insider_lookback_days: 3
