@@ -30,4 +30,4 @@ jobs:
           # l'environnement à l'import (dégradation propre sans clé réelle)
           PYTHONUTF8: "1"
           TZ: "Europe/Paris"
-        run: pytest tests -q
+        run: pytest tests -q --cov=. --cov-report=term
