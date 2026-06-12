@@ -48,6 +48,12 @@ start.py : PYTHONUTF8=1 aux enfants + garde anti-boucle-de-crash (5 relances/2mi
 - **safe_json.dump_atomic** (tmp + os.replace) sur tous les fichiers d'état JSON.
 - **main.py** : sleep 1s/ticker uniquement si appel Finnhub réel (pas si WebSocket) → passage ~5s.
 - CLAUDE.md compact à la racine (instructions Claude, économie de tokens).
+- **Lot A pro (12/06 soir)** : GZip dashboard + `/api/dashboard-state` (1 requête agrégée
+  pour le refresh 8 s : ticker_bar+summary+alerts_stats+movers, `?metrics=true` 1 tick/4 ;
+  les loaders JS acceptent du pré-chargé) ; bind 127.0.0.1 (DASHBOard_HOST pour LAN) ;
+  `log_setup.py` (logs/<process>.log rotatifs — branché main/start/dashboard, erreurs en
+  log.exception) ; `requirements.lock` (78 paquets épinglés).
+  ⚠️ JAMAIS de regex PowerShell sur les .py (casse l'UTF-8) — outil Edit uniquement.
 
 ## Structure fichiers
 ```
