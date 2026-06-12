@@ -1,0 +1,492 @@
+"""
+ml/portfolio_tracker.py — Suivi du portefeuille par poche
+==========================================================
+Fonctionnalités :
+  - Snapshots quotidiens (JSON) avec P&L par poche
+  - Métriques rolling : Sharpe 30j, max drawdown courant
+  - Export CSV journalier
+  - Rapport HTML interactif (Chart.js via CDN)
+  - Alertes si une poche dépasse son allocation cible de ±5%
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+import yaml
+
+log = logging.getLogger("portfolio_tracker")
+
+DATA_DIR     = Path(__file__).parent.parent / "data"
+SNAPSHOT_FILE = DATA_DIR / "portfolio_snapshots.json"
+CSV_FILE      = DATA_DIR / "portfolio_history.csv"
+REPORT_FILE   = DATA_DIR / "portfolio_report.html"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# ── Helpers ────────────────────────────────────────────────────────────────────
+
+def _load_cfg(path: str = "config/config.yaml") -> dict:
+    p = Path(__file__).parent.parent / path
+    try:
+        with open(p, encoding="utf-8") as f:
+            return yaml.safe_load(f)
+    except Exception:
+        return {}
+
+
+def rolling_sharpe(returns: pd.Series, window: int = 30, annual: float = 252) -> float:
+    """Sharpe ratio glissant annualisé sur la dernière `window` observations."""
+    tail = returns.dropna().tail(window)
+    if len(tail) < 5 or tail.std() == 0:
+        return 0.0
+    risk_free_daily = 0.04 / 252
+    return float(((tail.mean() - risk_free_daily) / tail.std()) * np.sqrt(annual))
+
+
+def max_drawdown(values: pd.Series) -> float:
+    """Max drawdown sur toute la série."""
+    if len(values) < 2:
+        return 0.0
+    peak = values.cummax()
+    dd   = (values - peak) / peak
+    return float(dd.min())
+
+
+# ── Pocket (poche du portefeuille) ────────────────────────────────────────────
+
+class Pocket:
+    """Représente une poche d'allocation (ETF, actions, Forex, cash)."""
+
+    def __init__(self, name: str, target_weight: float):
+        self.name           = name
+        self.target_weight  = target_weight
+        self.positions:     dict[str, float] = {}   # {ticker: market_value}
+        self.cash:          float = 0.0
+
+    @property
+    def market_value(self) -> float:
+        return sum(self.positions.values()) + self.cash
+
+    def add_position(self, ticker: str, market_value: float) -> None:
+        self.positions[ticker] = market_value
+
+    def to_dict(self) -> dict:
+        return {
+            "name":          self.name,
+            "target_weight": self.target_weight,
+            "market_value":  round(self.market_value, 2),
+            "positions":     {k: round(v, 2) for k, v in self.positions.items()},
+            "cash":          round(self.cash, 2),
+        }
+
+
+# ── Portfolio Tracker ──────────────────────────────────────────────────────────
+
+class PortfolioTracker:
+    """
+    Suit le portefeuille en temps réel par poche.
+
+    Usage :
+        tracker = PortfolioTracker()
+        tracker.update(account, positions, current_prices)
+        report  = tracker.generate_report()
+        alerts  = tracker.check_allocation_drift()
+    """
+
+    POCKET_MAP = {
+        # Mapping ticker → poche (complété dynamiquement via config)
+        "SPY": "passive_etf", "QQQ": "passive_etf",
+        "IWDA.AS": "passive_etf", "GLD": "passive_etf",
+        "EURUSD=X": "forex_options", "GBPUSD=X": "forex_options",
+        "USDJPY=X": "forex_options",
+    }
+
+    def __init__(self, config_path: str = "config/config.yaml"):
+        cfg = _load_cfg(config_path)
+        pocket_cfg = cfg.get("portfolio", {}).get("pockets", {})
+
+        self.pockets: dict[str, Pocket] = {
+            "passive_etf":   Pocket("passive_etf",   pocket_cfg.get("passive_etf",   {}).get("weight", 0.50)),
+            "active_stocks": Pocket("active_stocks",  pocket_cfg.get("active_stocks", {}).get("weight", 0.25)),
+            "forex_options": Pocket("forex_options",  pocket_cfg.get("forex_options", {}).get("weight", 0.15)),
+            "cash_reserve":  Pocket("cash_reserve",   pocket_cfg.get("cash_reserve",  {}).get("weight", 0.10)),
+        }
+
+        # Étendre le mapping depuis les univers config
+        universes = cfg.get("universes", {})
+        for etf in universes.get("passive_etf", []):
+            self.POCKET_MAP[etf] = "passive_etf"
+        for ticker in universes.get("us_stocks", []) + universes.get("cac40", []):
+            self.POCKET_MAP[ticker] = "active_stocks"
+        for ticker in universes.get("forex", []):
+            self.POCKET_MAP[ticker] = "forex_options"
+
+        self.snapshots: list[dict] = self._load_snapshots()
+        self.drift_threshold = 0.05   # ±5% → alerte
+
+    # ── Mise à jour ────────────────────────────────────────────────────────
+
+    def update(
+        self,
+        account:        dict,
+        positions:      list[dict],
+        current_prices: Optional[dict[str, float]] = None,
+    ) -> dict:
+        """
+        Met à jour le portefeuille avec les données broker actuelles.
+
+        Args:
+            account        : dict broker (portfolio_value, cash, ...)
+            positions      : liste de positions broker
+            current_prices : {ticker: price} pour recalcul MtM
+
+        Returns:
+            Snapshot courant (dict).
+        """
+        portfolio_value = float(account.get("portfolio_value", account.get("equity", 0)))
+        cash            = float(account.get("cash", 0))
+
+        # Réinitialiser les poches
+        for p in self.pockets.values():
+            p.positions = {}
+            p.cash = 0.0
+        self.pockets["cash_reserve"].cash = cash
+
+        # Assigner chaque position à sa poche
+        for pos in positions:
+            ticker = pos.get("symbol", pos.get("ticker", ""))
+            raw_mv = pos.get("market_value", 0)
+
+            # Recalcul MtM si prix fourni
+            if current_prices and ticker in current_prices:
+                qty = float(pos.get("qty", pos.get("position", 1)))
+                mv  = qty * current_prices[ticker]
+            else:
+                mv = float(raw_mv) if raw_mv else 0.0
+
+            pocket_name = self.POCKET_MAP.get(ticker, "active_stocks")
+            self.pockets[pocket_name].add_position(ticker, mv)
+
+        # Calcul des métriques
+        snapshot = self._build_snapshot(portfolio_value, cash)
+        self.snapshots.append(snapshot)
+        self._save_snapshots()
+        self._export_csv()
+
+        log.info(
+            f"Portfolio snapshot | "
+            f"valeur={portfolio_value:,.0f} | "
+            f"positions={len(positions)} | "
+            f"sharpe30={snapshot.get('sharpe_30d', 0):.2f}"
+        )
+        return snapshot
+
+    def _build_snapshot(self, portfolio_value: float, cash: float) -> dict:
+        now = datetime.now(timezone.utc).isoformat()
+
+        # P&L par rapport au snapshot précédent
+        prev_value = self.snapshots[-1]["portfolio_value"] if self.snapshots else portfolio_value
+        daily_return = (portfolio_value - prev_value) / prev_value if prev_value > 0 else 0.0
+
+        # Sharpe rolling 30j
+        returns_series = self._returns_series()
+        sharpe30 = rolling_sharpe(returns_series, window=30)
+
+        # Max drawdown global
+        values = pd.Series([s["portfolio_value"] for s in self.snapshots] + [portfolio_value])
+        dd     = max_drawdown(values)
+
+        # Répartition par poche
+        pocket_data = {}
+        for name, pocket in self.pockets.items():
+            mv       = pocket.market_value
+            weight   = mv / portfolio_value if portfolio_value > 0 else 0.0
+            drift    = weight - pocket.target_weight
+            pocket_data[name] = {
+                "market_value":   round(mv, 2),
+                "current_weight": round(weight, 4),
+                "target_weight":  pocket.target_weight,
+                "drift":          round(drift, 4),
+                "positions":      pocket.positions.copy(),
+            }
+
+        return {
+            "timestamp":       now,
+            "portfolio_value": round(portfolio_value, 2),
+            "cash":            round(cash, 2),
+            "daily_return":    round(daily_return, 6),
+            "sharpe_30d":      round(sharpe30, 3),
+            "max_drawdown":    round(dd, 4),
+            "pockets":         pocket_data,
+        }
+
+    def _returns_series(self) -> pd.Series:
+        if len(self.snapshots) < 2:
+            return pd.Series(dtype=float)
+        values = [s["portfolio_value"] for s in self.snapshots]
+        return pd.Series(values).pct_change().dropna()
+
+    # ── Alertes d'allocation ───────────────────────────────────────────────
+
+    def check_allocation_drift(self) -> list[dict]:
+        """
+        Vérifie si les poches ont dérivé de leur allocation cible.
+
+        Returns:
+            Liste d'alertes {pocket, current, target, drift, severity}.
+        """
+        if not self.snapshots:
+            return []
+
+        latest = self.snapshots[-1]
+        alerts = []
+
+        for name, data in latest.get("pockets", {}).items():
+            drift = data.get("drift", 0.0)
+            if abs(drift) >= self.drift_threshold:
+                severity = "CRITIQUE" if abs(drift) >= self.drift_threshold * 2 else "ATTENTION"
+                alerts.append({
+                    "pocket":   name,
+                    "current":  round(data["current_weight"], 3),
+                    "target":   data["target_weight"],
+                    "drift":    round(drift, 3),
+                    "severity": severity,
+                    "message":  (
+                        f"Poche '{name}' : {data['current_weight']:.1%} "
+                        f"(cible {data['target_weight']:.1%}, "
+                        f"dérive {drift:+.1%})"
+                    ),
+                })
+                log.warning(f"  ⚠️  Dérive allocation — {alerts[-1]['message']}")
+
+        return alerts
+
+    # ── Métriques courantes ────────────────────────────────────────────────
+
+    def current_metrics(self) -> dict:
+        """Retourne les métriques clés du portefeuille."""
+        if not self.snapshots:
+            return {}
+        latest = self.snapshots[-1]
+        returns = self._returns_series()
+
+        return {
+            "portfolio_value": latest["portfolio_value"],
+            "daily_return":    latest["daily_return"],
+            "sharpe_30d":      latest["sharpe_30d"],
+            "max_drawdown":    latest["max_drawdown"],
+            "n_snapshots":     len(self.snapshots),
+            "cumulative_return": (
+                (latest["portfolio_value"] / self.snapshots[0]["portfolio_value"] - 1)
+                if len(self.snapshots) > 1 else 0.0
+            ),
+            "total_return_pct": round(
+                (latest["portfolio_value"] / self.snapshots[0]["portfolio_value"] - 1) * 100
+                if len(self.snapshots) > 1 else 0.0, 2
+            ),
+        }
+
+    # ── Export ────────────────────────────────────────────────────────────
+
+    def _export_csv(self) -> None:
+        """Exporte l'historique en CSV."""
+        if not self.snapshots:
+            return
+        rows = []
+        for s in self.snapshots:
+            row = {
+                "timestamp":       s["timestamp"],
+                "portfolio_value": s["portfolio_value"],
+                "cash":            s["cash"],
+                "daily_return":    s["daily_return"],
+                "sharpe_30d":      s["sharpe_30d"],
+                "max_drawdown":    s["max_drawdown"],
+            }
+            for pocket_name, pdata in s.get("pockets", {}).items():
+                row[f"{pocket_name}_value"]  = pdata.get("market_value", 0)
+                row[f"{pocket_name}_weight"] = pdata.get("current_weight", 0)
+            rows.append(row)
+
+        pd.DataFrame(rows).to_csv(CSV_FILE, index=False)
+
+    def generate_html_report(self) -> Path:
+        """
+        Génère un rapport HTML interactif avec Chart.js.
+        Ouvrir dans un navigateur : file:///data/portfolio_report.html
+        """
+        if not self.snapshots:
+            log.warning("Pas de snapshot — rapport non généré")
+            return REPORT_FILE
+
+        labels  = [s["timestamp"][:10] for s in self.snapshots]
+        values  = [s["portfolio_value"] for s in self.snapshots]
+        returns = [round(s["daily_return"] * 100, 3) for s in self.snapshots]
+        metrics = self.current_metrics()
+
+        # Données par poche pour le dernier snapshot
+        latest = self.snapshots[-1]
+        pocket_labels  = list(latest["pockets"].keys())
+        pocket_values  = [v["market_value"] for v in latest["pockets"].values()]
+        pocket_targets = [v["target_weight"] * metrics["portfolio_value"]
+                          for v in latest["pockets"].values()]
+
+        html = f"""<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<title>Portfolio ML — Rapport</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  body {{ font-family: 'Segoe UI', sans-serif; background:#0d1117; color:#e6edf3; margin:20px; }}
+  h1   {{ color:#58a6ff; }} h2 {{ color:#8b949e; margin-top:30px; }}
+  .grid {{ display:grid; grid-template-columns:repeat(4,1fr); gap:15px; margin:20px 0; }}
+  .card {{ background:#161b22; border:1px solid #30363d; border-radius:8px; padding:15px; text-align:center; }}
+  .card .val {{ font-size:2em; font-weight:bold; color:#58a6ff; }}
+  .card .lbl {{ font-size:.85em; color:#8b949e; margin-top:5px; }}
+  .positive {{ color:#3fb950!important; }} .negative {{ color:#f85149!important; }}
+  canvas {{ max-height:300px; }}
+  .charts {{ display:grid; grid-template-columns:repeat(2,1fr); gap:20px; margin:20px 0; }}
+  .chart-box {{ background:#161b22; border:1px solid #30363d; border-radius:8px; padding:15px; }}
+</style>
+</head>
+<body>
+<h1>📈 Portfolio ML — Rapport de performance</h1>
+<p style="color:#8b949e">Généré le {datetime.now().strftime('%d/%m/%Y %H:%M')}</p>
+
+<div class="grid">
+  <div class="card">
+    <div class="val">${metrics.get('portfolio_value',0):,.0f}</div>
+    <div class="lbl">Valeur totale</div>
+  </div>
+  <div class="card">
+    <div class="val {'positive' if metrics.get('total_return_pct',0)>=0 else 'negative'}">
+      {metrics.get('total_return_pct',0):+.2f}%
+    </div>
+    <div class="lbl">Rendement total</div>
+  </div>
+  <div class="card">
+    <div class="val {'positive' if metrics.get('sharpe_30d',0)>=1 else ''}">{metrics.get('sharpe_30d',0):.2f}</div>
+    <div class="lbl">Sharpe 30j</div>
+  </div>
+  <div class="card">
+    <div class="val negative">{metrics.get('max_drawdown',0)*100:.1f}%</div>
+    <div class="lbl">Max Drawdown</div>
+  </div>
+</div>
+
+<div class="charts">
+  <div class="chart-box"><h2>Valeur du portefeuille</h2><canvas id="c1"></canvas></div>
+  <div class="chart-box"><h2>Rendements quotidiens (%)</h2><canvas id="c2"></canvas></div>
+  <div class="chart-box"><h2>Allocation actuelle</h2><canvas id="c3"></canvas></div>
+  <div class="chart-box"><h2>Allocation vs Cible</h2><canvas id="c4"></canvas></div>
+</div>
+
+<script>
+const labels = {json.dumps(labels)};
+const vals   = {json.dumps(values)};
+const rets   = {json.dumps(returns)};
+const pLabels = {json.dumps(pocket_labels)};
+const pVals   = {json.dumps(pocket_values)};
+const pTarget = {json.dumps(pocket_targets)};
+const colors  = ['#58a6ff','#3fb950','#d29922','#f85149'];
+
+new Chart(document.getElementById('c1'), {{
+  type:'line', data:{{labels, datasets:[{{data:vals, borderColor:'#58a6ff',
+  backgroundColor:'rgba(88,166,255,.1)', fill:true, pointRadius:0, tension:.3}}]}},
+  options:{{plugins:{{legend:{{display:false}}}}, scales:{{x:{{ticks:{{maxTicksLimit:8,color:'#8b949e'}}}},
+  y:{{ticks:{{color:'#8b949e'}}}}}}}}
+}});
+new Chart(document.getElementById('c2'), {{
+  type:'bar', data:{{labels, datasets:[{{data:rets,
+  backgroundColor: rets.map(v=>v>=0?'rgba(63,185,80,.7)':'rgba(248,81,73,.7)'),
+  borderRadius:2}}]}},
+  options:{{plugins:{{legend:{{display:false}}}},scales:{{x:{{ticks:{{maxTicksLimit:8,color:'#8b949e'}}}},
+  y:{{ticks:{{color:'#8b949e'}}}}}}}}
+}});
+new Chart(document.getElementById('c3'), {{
+  type:'doughnut', data:{{labels:pLabels, datasets:[{{data:pVals,
+  backgroundColor:colors}}]}},
+  options:{{plugins:{{legend:{{labels:{{color:'#e6edf3'}}}}}}}}
+}});
+new Chart(document.getElementById('c4'), {{
+  type:'bar', data:{{labels:pLabels, datasets:[
+    {{label:'Actuel', data:pVals, backgroundColor:'rgba(88,166,255,.7)'}},
+    {{label:'Cible',  data:pTarget, backgroundColor:'rgba(63,185,80,.5)'}}
+  ]}}, options:{{plugins:{{legend:{{labels:{{color:'#e6edf3'}}}}}},
+  scales:{{x:{{ticks:{{color:'#8b949e'}}}}, y:{{ticks:{{color:'#8b949e'}}}}}}}}
+}});
+</script>
+</body></html>"""
+
+        REPORT_FILE.write_text(html, encoding="utf-8")
+        log.info(f"Rapport HTML généré : {REPORT_FILE}")
+        return REPORT_FILE
+
+    # ── Persistance ────────────────────────────────────────────────────────
+
+    def _load_snapshots(self) -> list[dict]:
+        if SNAPSHOT_FILE.exists():
+            try:
+                data = json.loads(SNAPSHOT_FILE.read_text(encoding="utf-8"))
+                return data[-365:]   # garder 1 an max
+            except Exception:
+                return []
+        return []
+
+    def _save_snapshots(self) -> None:
+        SNAPSHOT_FILE.write_text(
+            json.dumps(self.snapshots[-365:], indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+
+# ── Point d'entrée ─────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    print("=" * 60)
+    print("  PortfolioTracker — Test avec données simulées")
+    print("=" * 60)
+
+    tracker = PortfolioTracker()
+
+    # Simuler 30 jours
+    import random
+    base_value = 10000.0
+
+    for day in range(30):
+        base_value *= (1 + random.gauss(0.0003, 0.012))
+
+        fake_account = {
+            "portfolio_value": round(base_value, 2),
+            "cash": round(base_value * 0.10, 2),
+        }
+        fake_positions = [
+            {"symbol": "NVDA", "market_value": round(base_value * 0.15, 2), "qty": 5},
+            {"symbol": "MSFT", "market_value": round(base_value * 0.10, 2), "qty": 3},
+            {"symbol": "SPY",  "market_value": round(base_value * 0.45, 2), "qty": 8},
+            {"symbol": "EURUSD=X", "market_value": round(base_value * 0.08, 2), "qty": 1000},
+        ]
+        snapshot = tracker.update(fake_account, fake_positions)
+
+    metrics = tracker.current_metrics()
+    print(f"\nMétriques après 30 jours :")
+    for k, v in metrics.items():
+        print(f"  {k:<25} : {v}")
+
+    print("\nAlertes d'allocation :")
+    alerts = tracker.check_allocation_drift()
+    for a in alerts:
+        print(f"  [{a['severity']}] {a['message']}")
+    if not alerts:
+        print("  Aucune dérive significative")
+
+    report_path = tracker.generate_html_report()
+    print(f"\nRapport HTML : {report_path}")
+    print("\n✅ PortfolioTracker OK")

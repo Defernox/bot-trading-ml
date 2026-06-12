@@ -1,0 +1,154 @@
+# ============================================================
+# momentum/config.yaml — Stratégie « Momentum + Filtre de Régime »
+# TOUS les paramètres de la stratégie. Aucun nombre magique dans le code.
+# ============================================================
+
+mode_defaults:
+  start: "2012-01-01"          # début du backtest
+  end: null                    # null = aujourd'hui
+
+# ---------- Univers ----------
+universe:
+  etf_core:                    # poche ETF, toujours éligible
+    [SPY, QQQ, IWM, EFA, XLK, XLE, XLF, XLI, XLV, XLP, GLD]
+  stocks_file: "universe.csv"  # optionnel : 1 ticker/ligne (S&P500 + NDX100).
+                               # Absent → fallback sur config.STOCKS du bot.
+  # Filtres de liquidité/qualité (appliqués chaque semaine)
+  min_price: 10.0              # prix > 10 $
+  min_dollar_volume: 50.0e6    # volume moyen 20 j × prix > 50 M$
+  min_history_days: 300        # historique minimal
+  max_gap_pct: 0.15            # exclusion si gap > 15 %...
+  gap_lookback_days: 90        # ...dans les 90 derniers jours
+  earnings_blackout_days: 3    # pas d'entrée si résultats < 3 j (ignoré si calendrier indispo)
+
+# ---------- Filtre de régime (sur ^GSPC et ^VIX, à la clôture) ----------
+regime:
+  index_symbol: "^GSPC"
+  vix_symbol: "^VIX"
+  sma_fast: 50
+  sma_slow: 200
+  vix_bull_max: 22.0           # BULL exige VIX < 22
+  vix_riskoff: 26.0            # VIX >= 26 → RISK_OFF (28 → 26 : choisi par les
+                               # 11 fenêtres du walk-forward à l'unanimité, 11/06/2026)
+  hysteresis_days: 3           # changement validé après N clôtures consécutives
+  exposure_cap:                # exposition max du portefeuille par régime
+    BULL: 1.00
+    NEUTRE: 0.60
+    RISK_OFF: 0.25
+  neutral_size_mult: 0.75      # NEUTRE : nouvelles entrées à taille réduite de 25 %
+
+# ---------- Screening / ranking momentum (hebdo, vendredi clôture) ----------
+screener:
+  top_n: 30                    # taille de la watchlist (20 → 30 : itération 11/06/2026,
+                               # le goulot était la rareté des signaux, voir README)
+  sma_trend: 200               # Close > SMA200
+  ema_trend: 50                # Close > EMA50
+  adx_period: 14
+  adx_min: 15.0                # 20 → 15 (itération 11/06/2026)
+  max_dist_52w_high: 0.25      # distance au plus haut 52 sem < 25 %
+  momentum_weights:            # score = somme(poids × perf) / vol annualisée 63 j
+    "126": 0.5
+    "63": 0.3
+    "21": 0.2
+  vol_window: 63
+
+# ---------- Signaux d'entrée ----------
+signals:
+  # Setup A — pullback en tendance
+  a_ema_fast: 20
+  a_ema_mid: 50
+  a_ema_slow: 200
+  a_pullback_atr: 1.0          # prix a approché la zone EMA20–EMA50 à < 1 ATR
+  a_pullback_lookback: 5       # ...au cours des 5 derniers jours
+  a_rsi_low: 45.0              # RSI passé sous 45...
+  a_rsi_recross: 50.0          # ...puis re-cassé 50 à la hausse
+  a_macd_hist_days: 2          # histogramme MACD croissant sur 2 jours
+  # Setup B — breakout
+  b_breakout_days: 55          # clôture > plus haut 55 j
+  b_volume_mult: 1.2           # volume > 1.2 × moyenne 20 j (1.5 → 1.2, itération 11/06/2026)
+  b_max_atr_pct: 0.06          # ATR14/Close < 6 %
+  # Commun
+  max_open_gap: 0.04           # annuler l'ordre si gap d'ouverture > 4 %
+
+# ---------- Sizing et plafonds ----------
+risk:
+  risk_per_trade: 0.012        # 1.2 % de l'equity par trade (0.8 % → 1.2 %, itération
+                               # 11/06/2026 ; 1.5 % testé = DD > 18 %, rejeté)
+  max_position_pct: 0.12       # une position ≤ 12 % de l'equity
+  max_positions: 10            # 8 → 10 (itération 11/06/2026)
+  max_positions_bull: 12       # autorisé en BULL si drawdown courant < 5 %
+  bull_extra_dd_max: 0.05
+  max_sector_pct: 0.30         # ≤ 30 % de l'equity par secteur
+  corr_window: 60
+  corr_threshold: 0.8
+  corr_max_pairs: 3            # max 3 positions corrélées > 0.8 entre elles
+  cash_rate_annual: 0.02       # rémunération du cash en backtest
+
+# ---------- Sorties ----------
+exits:
+  stop_atr_mult: 3.0           # stop initial = entrée − 3 × ATR14 (2.2 → 3.0, itération
+                               # 11/06/2026 : 2.2 coupait trop de pullbacks, win rate 46→52 %)
+  atr_period: 14
+  breakeven_r: 1.0             # stop → entrée quand gain ≥ +1R
+  partial_r: 2.0               # vendre 1/3 à +2R
+  partial_fraction: 0.3333
+  trail_atr_mult: 3.5          # chandelier : plus_haut − 3.5 × ATR22 (3.0 → 3.5)
+  trail_atr_period: 22
+  trail_atr_mult_riskoff: 2.0  # resserré en RISK_OFF pour les gagnants
+  ema_exit: 50                 # 2 clôtures consécutives sous EMA50 → sortie
+  ema_exit_closes: 2
+  time_stop_days: 45           # jours de bourse sans atteindre +0.5R
+  time_stop_min_r: 0.5
+
+# ---------- Risk management global ----------
+kill_switch:
+  dd_half: 0.15                # DD > 15 % → exposition cible /2 + pas d'entrée 10 j
+                               # (12 % → 15 %, itération 11/06/2026 : à 12 % il se
+                               # re-déclenchait en boucle sur 2019 et gelait le bot)
+  dd_half_cooldown_days: 10
+  dd_flat: 0.18                # DD > 18 % → tout liquider, flat
+  flat_resume_wait_days: 10    # reprise : régime BULL confirmé + 10 j d'attente
+  daily_loss_limit: 0.03       # perte du jour > 3 % → pas d'entrée 5 j
+  daily_loss_cooldown_days: 5
+  # Filtre événements : pas d'entrée la veille de ces dates (à maintenir à la main)
+  event_blackout_dates: []     # ex. ["2026-06-17", "2026-07-15"]  (FOMC, CPI US)
+
+# ---------- Coûts (backtest) ----------
+costs:
+  fee_pct: 0.0010              # 0.10 % par ordre
+  slippage_pct: 0.0005         # 0.05 %
+
+# ---------- Backtest / validation ----------
+backtest:
+  initial_capital: 100000.0
+  benchmark: "SPY"
+  monte_carlo_runs: 1000
+  seed: 42
+  # Walk-forward : optimisation 3 ans / test 1 an (voir backtester.walk_forward)
+  wf_train_years: 3
+  wf_test_years: 1
+  # Robustesse : chaque paramètre optimisé varie de ±20 %
+  robustness_params: [exits.trail_atr_mult, regime.vix_riskoff, screener.vol_window]
+
+# ---------- Filtre ML v2 (§13 — PUR FILTRE, jamais générateur de trades) ----------
+ml_filter:
+  enabled: false               # true = n'exécuter un signal que si proba ≥ min_proba
+                               # ⚠️ ne l'activer en backtest QUE sur --start 2024-01-01+
+                               # (modèle entraîné ≤ 2021, validé 2022-23 : avant = fuite)
+  min_proba: 0.55
+  model_file: "data/momentum/ml_model.json"
+  train_end: "2021-12-31"      # split temporel strict
+  val_end: "2023-12-31"
+  purge_days: 65               # purge calendaire (~45 j de bourse de fenêtre de label)
+
+# ---------- Paper trading ----------
+paper:
+  state_file: "data/momentum/paper_state.json"
+  journal_file: "data/momentum/journal_trades.csv"
+  capital: 100000.0
+  discord_alerts: true         # réutilise discord_alert.send_custom_alert du bot
+
+# ---------- Live (DÉSACTIVÉ par défaut — voir README) ----------
+live:
+  enabled: false               # nécessite AUSSI la variable d'env LIVE=true
+                               # ET une confirmation interactive au lancement

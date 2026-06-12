@@ -1,0 +1,20 @@
+# Environnement
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets — JAMAIS versionnés
+.env
+
+# Données runtime / état (régénérés par le bot)
+data/
+logs/
+models/
+sent_alerts.json
+trade_log.json
+auto_trade.json
+*.log
+
+# Local Claude
+.claude/settings.local.json

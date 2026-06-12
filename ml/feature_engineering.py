@@ -1,0 +1,413 @@
+"""
+ml/feature_engineering.py — Feature engineering pour les signaux ML
+=====================================================================
+Construit la matrice de features à partir des données OHLCV + macro.
+
+Features calculées :
+  Tendance   : EMA 20/50/200, MACD, ADX
+  Momentum   : RSI(14), Stochastique(14,3), ROC(10)
+  Volatilité : ATR(14), Bollinger Bands(20,2), vol réalisée
+  Volume     : OBV, ratio volume/moyenne 20j
+  Relatives  : price vs EMA200, EMA20 vs EMA50, EMA50 vs EMA200
+  Macro      : spread T10Y2Y, VIX, DXY, Fed Funds (si disponibles)
+  Cible (y)  : rendement forward N jours > seuil → signal long (1/0)
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+import ta
+import yaml
+
+log = logging.getLogger("feature_engineering")
+
+
+# ── Configuration ──────────────────────────────────────────────────────────────
+
+def _load_cfg(path: str = "config/config.yaml") -> dict:
+    p = Path(__file__).parent.parent / path
+    with open(p, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+# ── Feature Engineering ────────────────────────────────────────────────────────
+
+class FeatureEngineer:
+    """
+    Calcule les features techniques, macro et le signal cible.
+
+    Usage :
+        fe = FeatureEngineer()
+        X, y = fe.build_feature_matrix(ohlcv_df, macro_df)
+        # X : DataFrame features, y : Series 0/1
+    """
+
+    # Features sélectionnées pour le modèle (ordre fixe)
+    FEATURE_COLS: list[str] = [
+        # Tendance
+        "ema_20", "ema_50", "ema_200",
+        "macd", "macd_signal", "macd_diff",
+        "adx", "adx_pos", "adx_neg",
+        # Momentum
+        "rsi", "stoch_k", "stoch_d", "roc_10",
+        # Volatilité
+        "atr_14", "bb_pct", "bb_width", "volatility_20d",
+        # Volume
+        "obv_norm", "volume_ratio_20",
+        # Relatives (sans unité)
+        "price_vs_ema200", "ema20_vs_ema50", "ema50_vs_ema200",
+        # Rendements passés
+        "return_1d", "return_5d", "return_20d",
+        # Macro (optionnel — rempli si dispo)
+        "spread_10y2y", "vix", "vix_momentum_5d",
+        "fedfunds", "dxy_momentum_5d",
+    ]
+
+    def __init__(self, config_path: str = "config/config.yaml"):
+        try:
+            self.cfg = _load_cfg(config_path)
+        except Exception:
+            self.cfg = {}
+        self.forward_days: int  = 5     # horizon de prédiction en jours
+        self.signal_threshold: float = 0.01  # rendement minimum pour signal=1
+
+    # ── Indicateurs techniques ─────────────────────────────────────────────
+
+    def compute_technical(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Ajoute tous les indicateurs techniques au DataFrame OHLCV.
+
+        Args:
+            df : DataFrame avec colonnes open/high/low/close/volume, index UTC
+
+        Returns:
+            DataFrame enrichi avec les features techniques.
+        """
+        if df.empty or "close" not in df.columns:
+            return df
+
+        result = df.copy()
+        close  = result["close"]
+        high   = result["high"]
+        low    = result["low"]
+        vol    = result.get("volume", pd.Series(0.0, index=result.index))
+        has_vol = "volume" in df.columns and df["volume"].sum() > 0
+
+        # ── Tendance ────────────────────────────────────────────────────
+        for w in [20, 50, 200]:
+            try:
+                result[f"ema_{w}"] = ta.trend.EMAIndicator(
+                    close=close, window=w
+                ).ema_indicator()
+            except Exception:
+                result[f"ema_{w}"] = np.nan
+
+        try:
+            macd_ind          = ta.trend.MACD(close=close)
+            result["macd"]        = macd_ind.macd()
+            result["macd_signal"] = macd_ind.macd_signal()
+            result["macd_diff"]   = macd_ind.macd_diff()
+        except Exception:
+            result["macd"] = result["macd_signal"] = result["macd_diff"] = np.nan
+
+        try:
+            adx_ind           = ta.trend.ADXIndicator(
+                high=high, low=low, close=close, window=14
+            )
+            result["adx"]     = adx_ind.adx()
+            result["adx_pos"] = adx_ind.adx_pos()
+            result["adx_neg"] = adx_ind.adx_neg()
+        except Exception:
+            result["adx"] = result["adx_pos"] = result["adx_neg"] = np.nan
+
+        # ── Momentum ────────────────────────────────────────────────────
+        try:
+            result["rsi"] = ta.momentum.RSIIndicator(
+                close=close, window=14
+            ).rsi()
+        except Exception:
+            result["rsi"] = np.nan
+
+        try:
+            stoch = ta.momentum.StochasticOscillator(
+                high=high, low=low, close=close, window=14, smooth_window=3
+            )
+            result["stoch_k"] = stoch.stoch()
+            result["stoch_d"] = stoch.stoch_signal()
+        except Exception:
+            result["stoch_k"] = result["stoch_d"] = np.nan
+
+        try:
+            result["roc_10"] = ta.momentum.ROCIndicator(
+                close=close, window=10
+            ).roc()
+        except Exception:
+            result["roc_10"] = np.nan
+
+        # ── Volatilité ──────────────────────────────────────────────────
+        try:
+            result["atr_14"] = ta.volatility.AverageTrueRange(
+                high=high, low=low, close=close, window=14
+            ).average_true_range()
+        except Exception:
+            result["atr_14"] = np.nan
+
+        try:
+            bb = ta.volatility.BollingerBands(close=close, window=20, window_dev=2)
+            result["bb_high"]  = bb.bollinger_hband()
+            result["bb_low"]   = bb.bollinger_lband()
+            result["bb_mid"]   = bb.bollinger_mavg()
+            result["bb_pct"]   = bb.bollinger_pband()   # 0–1 position dans les bandes
+            result["bb_width"] = bb.bollinger_wband()   # largeur relative
+        except Exception:
+            for col in ["bb_high", "bb_low", "bb_mid", "bb_pct", "bb_width"]:
+                result[col] = np.nan
+
+        # Volatilité réalisée (rolling std des rendements journaliers)
+        result["volatility_20d"] = close.pct_change().rolling(20).std()
+
+        # ── Volume ──────────────────────────────────────────────────────
+        if has_vol:
+            try:
+                obv_raw = ta.volume.OnBalanceVolumeIndicator(
+                    close=close, volume=vol
+                ).on_balance_volume()
+                # Normaliser OBV par son écart-type 50j pour le rendre comparable
+                obv_std = obv_raw.rolling(50).std().replace(0, np.nan)
+                result["obv_norm"]        = obv_raw / obv_std
+                result["volume_ratio_20"] = vol / vol.rolling(20).mean()
+            except Exception:
+                result["obv_norm"] = result["volume_ratio_20"] = np.nan
+        else:
+            result["obv_norm"] = result["volume_ratio_20"] = np.nan
+
+        # ── Features relatives (sans unité — robustes à l'échelle de prix) ──
+        ema_200 = result["ema_200"].replace(0, np.nan)
+        ema_50  = result["ema_50"].replace(0, np.nan)
+        result["price_vs_ema200"] = (close - ema_200) / ema_200
+        result["ema20_vs_ema50"]  = (result["ema_20"] - ema_50) / ema_50
+        result["ema50_vs_ema200"] = (ema_50 - ema_200) / ema_200
+
+        # ── Rendements passés ────────────────────────────────────────────
+        result["return_1d"]  = close.pct_change(1)
+        result["return_5d"]  = close.pct_change(5)
+        result["return_20d"] = close.pct_change(20)
+
+        return result
+
+    # ── Données macro ──────────────────────────────────────────────────────
+
+    def merge_macro(
+        self,
+        df: pd.DataFrame,
+        macro: pd.DataFrame,
+    ) -> pd.DataFrame:
+        """
+        Fusionne les features macro FRED avec le DataFrame ticker.
+        Aligne sur l'index du DataFrame (forward-fill des données hebdo/mensuel).
+
+        Args:
+            df    : DataFrame avec features techniques
+            macro : DataFrame retourné par DataPipeline.fetch_macro()
+
+        Returns:
+            DataFrame enrichi avec les colonnes macro.
+        """
+        if macro is None or macro.empty:
+            for col in ["spread_10y2y", "vix", "vix_momentum_5d",
+                        "fedfunds", "dxy_momentum_5d"]:
+                df[col] = np.nan
+            return df
+
+        result = df.copy()
+
+        # Aligner les index (reindex + ffill)
+        macro_aligned = macro.reindex(result.index, method="ffill")
+
+        # Spread 10Y–2Y (indicateur de récession)
+        if "T10Y2Y" in macro_aligned.columns:
+            result["spread_10y2y"] = macro_aligned["T10Y2Y"]
+        elif "T10Y2Y_calc" in macro_aligned.columns:
+            result["spread_10y2y"] = macro_aligned["T10Y2Y_calc"]
+        else:
+            result["spread_10y2y"] = np.nan
+
+        # VIX et momentum VIX 5j
+        if "VIXCLS" in macro_aligned.columns:
+            result["vix"]              = macro_aligned["VIXCLS"]
+            result["vix_momentum_5d"]  = macro_aligned["VIXCLS"].pct_change(5)
+        else:
+            result["vix"] = result["vix_momentum_5d"] = np.nan
+
+        # Fed Funds Rate
+        if "FEDFUNDS" in macro_aligned.columns:
+            result["fedfunds"] = macro_aligned["FEDFUNDS"]
+        else:
+            result["fedfunds"] = np.nan
+
+        # DXY momentum 5j
+        if "DTWEXBGS" in macro_aligned.columns:
+            result["dxy_momentum_5d"] = macro_aligned["DTWEXBGS"].pct_change(5)
+        else:
+            result["dxy_momentum_5d"] = np.nan
+
+        return result
+
+    # ── Cible (variable à prédire) ────────────────────────────────────────
+
+    def compute_target(
+        self,
+        df: pd.DataFrame,
+        forward_days: Optional[int] = None,
+        threshold: Optional[float] = None,
+    ) -> pd.DataFrame:
+        """
+        Calcule la variable cible binaire (sans lookahead).
+
+        y = 1 si le rendement forward_days jours est > threshold
+        y = 0 sinon (flat ou négatif)
+
+        ⚠️  Les dernières forward_days lignes auront y = NaN
+           et devront être exclues de l'entraînement.
+
+        Args:
+            df           : DataFrame avec colonne 'close'
+            forward_days : horizon de prédiction (défaut : self.forward_days)
+            threshold    : rendement minimum (défaut : self.signal_threshold)
+
+        Returns:
+            DataFrame avec colonnes 'forward_return' et 'y'.
+        """
+        n = forward_days or self.forward_days
+        t = threshold    or self.signal_threshold
+
+        result = df.copy()
+        # Rendement futur calculé sur la clôture (sans lookahead)
+        result["forward_return"] = result["close"].shift(-n) / result["close"] - 1
+        result["y"] = (result["forward_return"] > t).astype(float)
+        # Les n dernières lignes n'ont pas de futur → NaN
+        result.loc[result.index[-n:], ["forward_return", "y"]] = np.nan
+
+        pos_rate = result["y"].dropna().mean()
+        log.debug(f"  Taux de signal positif : {pos_rate:.1%} ({n}j, seuil {t:.1%})")
+
+        return result
+
+    # ── Matrice de features finale ────────────────────────────────────────
+
+    def build_feature_matrix(
+        self,
+        df: pd.DataFrame,
+        macro: Optional[pd.DataFrame] = None,
+        forward_days: int = 5,
+        threshold: float = 0.01,
+    ) -> tuple[pd.DataFrame, pd.Series]:
+        """
+        Pipeline complet : OHLCV → features techniques + macro + cible.
+
+        Args:
+            df           : DataFrame OHLCV normalisé (de data_pipeline)
+            macro        : DataFrame macro FRED (optionnel)
+            forward_days : horizon de prédiction
+            threshold    : seuil de rendement positif
+
+        Returns:
+            (X, y) prêts pour l'entraînement :
+              X : DataFrame features (FEATURE_COLS disponibles)
+              y : Series 0/1 (NaN supprimés)
+        """
+        if df.empty:
+            return pd.DataFrame(), pd.Series(dtype=float)
+
+        # 1. Indicateurs techniques
+        feat = self.compute_technical(df)
+
+        # 2. Features macro
+        if macro is not None and not macro.empty:
+            feat = self.merge_macro(feat, macro)
+        else:
+            for col in ["spread_10y2y", "vix", "vix_momentum_5d",
+                        "fedfunds", "dxy_momentum_5d"]:
+                feat[col] = np.nan
+
+        # 3. Cible
+        feat = self.compute_target(feat, forward_days, threshold)
+
+        # 4. Sélection des colonnes disponibles
+        available = [c for c in self.FEATURE_COLS if c in feat.columns]
+        X_raw = feat[available + ["y"]].copy()
+
+        # 5. Supprimer les lignes avec cible NaN (fin de série)
+        X_raw = X_raw.dropna(subset=["y"])
+
+        # 6. Supprimer les lignes avec trop de NaN dans les features (début de série)
+        #    (les indicateurs longs comme EMA200 ont besoin de ~200 barres)
+        feature_cols = [c for c in available if c != "y"]
+        X_raw = X_raw.dropna(subset=feature_cols, thresh=int(len(feature_cols) * 0.7))
+
+        if X_raw.empty:
+            log.warning("Matrice de features vide après nettoyage")
+            return pd.DataFrame(), pd.Series(dtype=float)
+
+        # 7. Remplir les NaN restants par la médiane de chaque colonne
+        #    Fallback 0 pour les colonnes 100% NaN (ex: macro sans FRED_API_KEY)
+        X = X_raw[feature_cols].copy()
+        X = X.fillna(X.median(numeric_only=True))
+        X = X.fillna(0)  # colonnes entièrement NaN → 0 (macro indisponible)
+
+        y = X_raw["y"].astype(int)
+
+        log.info(
+            f"Matrice features : {X.shape[0]} échantillons × {X.shape[1]} features | "
+            f"signal=1 : {y.mean():.1%}"
+        )
+        return X, y
+
+    # ── Utilitaire ────────────────────────────────────────────────────────
+
+    def feature_names(self, df: pd.DataFrame) -> list[str]:
+        """Retourne la liste des features effectivement présentes."""
+        return [c for c in self.FEATURE_COLS if c in df.columns]
+
+
+# ── Point d'entrée ─────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    import sys, os
+    sys.path.insert(0, str(Path(__file__).parent.parent))
+
+    from ml.data_pipeline import DataPipeline
+
+    print("=" * 60)
+    print("  FeatureEngineer — Test")
+    print("=" * 60)
+
+    pipeline = DataPipeline()
+    fe = FeatureEngineer()
+
+    print("\n[1] Chargement NVDA 2 ans...")
+    df = pipeline.fetch_ohlcv("NVDA", period="2y")
+    print(f"  Barres brutes : {len(df)}")
+
+    print("\n[2] Calcul des features techniques...")
+    feat = fe.compute_technical(df)
+    tech_cols = [c for c in feat.columns if c not in df.columns]
+    print(f"  Features ajoutées : {len(tech_cols)}")
+    print(f"  Colonnes : {tech_cols[:10]}...")
+
+    print("\n[3] Construction matrice features + cible...")
+    X, y = fe.build_feature_matrix(df, forward_days=5, threshold=0.01)
+    if not X.empty:
+        print(f"  X : {X.shape}")
+        print(f"  y : {y.shape} | signal=1 : {y.mean():.1%}")
+        print(f"  NaN dans X : {X.isna().sum().sum()}")
+        print(f"\nAperçu (5 dernières lignes) :\n{X.tail(3).to_string()}")
+    else:
+        print("  ⚠️  Matrice vide")
+
+    print("\n✅ FeatureEngineer OK")

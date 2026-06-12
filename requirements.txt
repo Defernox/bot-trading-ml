@@ -1,0 +1,56 @@
+# ============================================================
+# Système de surveillance (market_agent — existant)
+# ============================================================
+finnhub-python>=2.4.18
+yfinance>=0.2.36
+schedule>=1.2.0
+pandas>=2.0.0
+python-dotenv>=1.0.0
+requests>=2.28.0
+discord.py>=2.3.0
+fastapi>=0.110.0
+uvicorn>=0.27.0
+jinja2>=3.1.0
+
+# ============================================================
+# Module ML — data_pipeline.py
+# ============================================================
+fredapi>=0.5.0          # Données macro FRED (clé API gratuite sur fred.stlouisfed.org)
+pyyaml>=6.0             # Lecture config.yaml
+pyarrow>=14.0.0         # Sérialisation Parquet (cache)
+numpy>=1.26.0
+
+# ============================================================
+# Module ML — feature_engineering.py (prochain)
+# ============================================================
+pandas-ta>=0.3.14b       # Indicateurs techniques (TA sans dépendance C++)
+
+# ============================================================
+# Module ML — ml_model.py (à venir)
+# ============================================================
+scikit-learn>=1.4.0
+xgboost>=2.0.0
+joblib>=1.3.0
+
+# ============================================================
+# Module ML — execution_engine.py (à venir)
+# ============================================================
+ib-insync>=0.9.86        # Interactive Brokers (TWS/IB Gateway requis)
+
+# ============================================================
+# Module ML — portfolio_tracker.py (à venir)
+# ============================================================
+plotly>=5.18.0
+
+# ============================================================
+# Améliorations v3.1
+# ============================================================
+alpaca-py>=0.28.0       # WebSocket Alpaca (flux de prix temps réel)
+psutil>=5.9.0           # Monitoring des processus système
+websocket-client>=1.7.0 # Dépendance WebSocket
+
+# ============================================================
+# Tests
+# ============================================================
+pytest>=7.4.0
+pytest-mock>=3.12.0

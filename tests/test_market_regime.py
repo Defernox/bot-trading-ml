@@ -1,0 +1,157 @@
+"""Tests market_regime.py + DCA passif (ml_bot._maybe_dca) — tout mocké."""
+
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from ml import market_regime
+
+_CFG = {"vix_stress": 21.0, "vix_crise": 28.0,
+        "stress_prob_bonus": 0.05, "stress_size_mult": 0.60}
+
+
+# ── Classification ───────────────────────────────────────────────────────────
+
+class TestClassify:
+    def test_normal_below_stress(self):
+        assert market_regime.classify(20.9, _CFG) == "normal"
+
+    def test_stress_at_threshold(self):
+        assert market_regime.classify(21.0, _CFG) == "stress"
+
+    def test_stress_below_crise(self):
+        assert market_regime.classify(27.9, _CFG) == "stress"
+
+    def test_crise_at_threshold(self):
+        assert market_regime.classify(28.0, _CFG) == "crise"
+
+    def test_unknown_vix_is_normal(self):
+        # VIX indisponible → pas de blocage aveugle
+        assert market_regime.classify(None, _CFG) == "normal"
+
+
+class TestGetRegime:
+    def test_normal_params(self):
+        r = market_regime.get_regime(vix=15.0)
+        assert r["regime"] == "normal"
+        assert r["prob_bonus"] == 0.0
+        assert r["size_mult"] == 1.0
+        assert r["allow_new"] is True
+
+    def test_stress_params(self):
+        r = market_regime.get_regime(vix=23.0)
+        assert r["regime"] == "stress"
+        assert r["prob_bonus"] == pytest.approx(0.05)
+        assert r["size_mult"] == pytest.approx(0.60)
+        assert r["allow_new"] is True
+
+    def test_crise_blocks_entries(self):
+        r = market_regime.get_regime(vix=31.0)
+        assert r["regime"] == "crise"
+        assert r["allow_new"] is False
+        assert r["size_mult"] == 0.0
+
+
+# ── DCA passif ───────────────────────────────────────────────────────────────
+
+from ml_bot import MLBot   # noqa: E402
+
+
+def _dummy(tmp_path, *, regime="stress", enabled=True, dry_run=False,
+           cash=90_000.0):
+    """Objet minimal portant tout ce que _maybe_dca consulte."""
+    class D:
+        pass
+    d = D()
+    d.cfg = {
+        "dca": {"enabled": enabled, "etf": "SPY", "drift_min": 0.20,
+                "tranche_pct": 0.02, "stress_factor": 0.5},
+        "portfolio": {"pockets": {"passive_etf": {"weight": 0.50}}},
+    }
+    d._regime = market_regime.get_regime(
+        vix={"normal": 15.0, "stress": 23.0, "crise": 31.0}[regime])
+    d._broker_cash = {"alpaca": cash}
+    d.dry_run = dry_run
+    d._DCA_STAMP = tmp_path / "last_dca.txt"
+    return d
+
+
+_SNAPSHOT = {"portfolio_value": 100_000.0,
+             "pockets": {"passive_etf": {"market_value": 700.0}}}   # 0.7% vs 50%
+
+
+@pytest.fixture(autouse=True)
+def _no_discord():
+    with patch("discord_alert.send_custom_alert"):
+        yield
+
+
+class TestDCA:
+    def test_buys_half_tranche_in_stress(self, tmp_path):
+        d = _dummy(tmp_path, regime="stress")
+        with patch("trading_engine.is_market_open", return_value=True), \
+             patch("trading_engine.place_simple_order",
+                   return_value={"id": "ok"}) as order:
+            MLBot._maybe_dca(d, _SNAPSHOT)
+        order.assert_called_once()
+        ticker, side, notional = order.call_args[0]
+        assert (ticker, side) == ("SPY", "buy")
+        # 90 000 × 2% × 0.5 (stress) = 900
+        assert notional == pytest.approx(900.0)
+        assert d._DCA_STAMP.read_text().strip() != ""   # tampon quotidien posé
+
+    def test_full_tranche_in_normal(self, tmp_path):
+        d = _dummy(tmp_path, regime="normal")
+        with patch("trading_engine.is_market_open", return_value=True), \
+             patch("trading_engine.place_simple_order",
+                   return_value={"id": "ok"}) as order:
+            MLBot._maybe_dca(d, _SNAPSHOT)
+        assert order.call_args[0][2] == pytest.approx(1800.0)   # 90k × 2%
+
+    def test_no_dca_in_crise(self, tmp_path):
+        d = _dummy(tmp_path, regime="crise")
+        with patch("trading_engine.place_simple_order") as order:
+            MLBot._maybe_dca(d, _SNAPSHOT)
+        order.assert_not_called()
+
+    def test_no_dca_if_disabled(self, tmp_path):
+        d = _dummy(tmp_path, enabled=False)
+        with patch("trading_engine.place_simple_order") as order:
+            MLBot._maybe_dca(d, _SNAPSHOT)
+        order.assert_not_called()
+
+    def test_one_tranche_per_day(self, tmp_path):
+        from datetime import datetime, timezone
+        d = _dummy(tmp_path)
+        d._DCA_STAMP.write_text(datetime.now(timezone.utc).date().isoformat())
+        with patch("trading_engine.is_market_open", return_value=True), \
+             patch("trading_engine.place_simple_order") as order:
+            MLBot._maybe_dca(d, _SNAPSHOT)
+        order.assert_not_called()
+
+    def test_no_dca_when_pocket_near_target(self, tmp_path):
+        d = _dummy(tmp_path)
+        snapshot = {"portfolio_value": 100_000.0,
+                    "pockets": {"passive_etf": {"market_value": 45_000.0}}}  # 45% vs 50%
+        with patch("trading_engine.is_market_open", return_value=True), \
+             patch("trading_engine.place_simple_order") as order:
+            MLBot._maybe_dca(d, snapshot)
+        order.assert_not_called()
+
+    def test_no_dca_market_closed(self, tmp_path):
+        d = _dummy(tmp_path)
+        with patch("trading_engine.is_market_open", return_value=False), \
+             patch("trading_engine.place_simple_order") as order:
+            MLBot._maybe_dca(d, _SNAPSHOT)
+        order.assert_not_called()
+
+    def test_dry_run_no_order(self, tmp_path):
+        d = _dummy(tmp_path, dry_run=True)
+        with patch("trading_engine.is_market_open", return_value=True), \
+             patch("trading_engine.place_simple_order") as order:
+            MLBot._maybe_dca(d, _SNAPSHOT)
+        order.assert_not_called()

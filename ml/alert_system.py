@@ -1,0 +1,502 @@
+"""
+ml/alert_system.py — Système d'alertes Discord pour le bot ML
+==============================================================
+Réutilise le canal Discord existant (DISCORD_WEBHOOK_URL).
+Formats dédiés :
+  - Signal ML (ticker, proba, features importantes)
+  - Ordre exécuté (broker, côté, prix, SL, TP)
+  - Stop touché / take-profit
+  - Dérive d'allocation de poche
+  - Drawdown critique
+  - Rapport quotidien de performance
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+import requests
+
+log = logging.getLogger("alert_system")
+
+_ML_SIGNAL_LOG = Path(__file__).parent.parent / "data" / "ml_signals.json"
+_ML_SIGNAL_LOG.parent.mkdir(exist_ok=True)
+
+def _log_ml_signal(entry: dict) -> None:
+    """Sauvegarde le signal ML localement pour le dashboard (200 max)."""
+    try:
+        history = []
+        if _ML_SIGNAL_LOG.exists():
+            try:
+                history = json.loads(_ML_SIGNAL_LOG.read_text(encoding="utf-8"))
+            except Exception:
+                history = []
+        history.insert(0, entry)
+        _ML_SIGNAL_LOG.write_text(
+            json.dumps(history[:200], ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        log.warning(f"[ML SIGNAL LOG] {e}")
+
+
+# ── Configuration ──────────────────────────────────────────────────────────────
+
+WEBHOOK_URL: str = os.getenv("DISCORD_WEBHOOK_URL", "")
+BOT_NAME:    str = "ML Trading Bot"
+AVATAR_URL:  str = (
+    "https://cdn.jsdelivr.net/gh/twitter/twemoji@14/assets/72x72/1f916.png"
+)  # emoji robot
+
+# Couleurs Discord (décimal)
+_COLOR = {
+    "buy":      0x3FB950,   # vert
+    "sell":     0xF85149,   # rouge
+    "info":     0x58A6FF,   # bleu
+    "warning":  0xD29922,   # orange
+    "critical": 0xFF0000,   # rouge vif
+    "neutral":  0x8B949E,   # gris
+}
+
+
+# ── Envoi bas-niveau ───────────────────────────────────────────────────────────
+
+def _send_embed(embed: dict, username: str = BOT_NAME) -> bool:
+    """
+    Envoie un embed Discord via webhook.
+
+    Returns:
+        True si envoi réussi, False sinon.
+    """
+    if not WEBHOOK_URL:
+        log.warning("DISCORD_WEBHOOK_URL non configurée — alerte non envoyée")
+        return False
+
+    payload = {
+        "username":   username,
+        "avatar_url": AVATAR_URL,
+        "embeds":     [embed],
+    }
+    try:
+        resp = requests.post(WEBHOOK_URL, json=payload, timeout=10)
+        resp.raise_for_status()
+        return True
+    except requests.RequestException as e:
+        log.error(f"Erreur envoi Discord : {e}")
+        return False
+
+
+def _send_plain(message: str, username: str = BOT_NAME) -> bool:
+    """Envoie un message texte simple."""
+    if not WEBHOOK_URL:
+        return False
+    payload = {"username": username, "content": message}
+    try:
+        resp = requests.post(WEBHOOK_URL, json=payload, timeout=10)
+        resp.raise_for_status()
+        return True
+    except requests.RequestException as e:
+        log.error(f"Erreur envoi Discord : {e}")
+        return False
+
+
+# ── Formatters ─────────────────────────────────────────────────────────────────
+
+def _fmt_pct(v: float) -> str:
+    return f"{v*100:+.2f}%"
+
+
+def _fmt_price(v: float, currency: str = "$") -> str:
+    return f"{currency}{v:,.2f}"
+
+
+def _now_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+# ── Alertes spécialisées ───────────────────────────────────────────────────────
+
+class MLAlertSystem:
+    """
+    Système d'alertes Discord dédié au bot ML.
+
+    Usage :
+        alerts = MLAlertSystem()
+        alerts.signal(ticker="NVDA", side="buy", prob=0.78, features={"rsi": 32.1})
+        alerts.order_executed(result_dict)
+        alerts.daily_report(metrics_dict, allocation_dict)
+    """
+
+    def __init__(self, webhook_url: Optional[str] = None):
+        global WEBHOOK_URL
+        if webhook_url:
+            WEBHOOK_URL = webhook_url
+        elif not WEBHOOK_URL:
+            WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
+
+    # ── Signal ML ─────────────────────────────────────────────────────────
+
+    def signal(
+        self,
+        ticker:   str,
+        side:     str,
+        prob:     float,
+        model:    str = "XGBoost",
+        features: Optional[dict] = None,
+        kelly_f:  float = 0.0,
+        notional: float = 0.0,
+    ) -> bool:
+        """
+        Alerte de signal ML avant exécution.
+
+        Args:
+            ticker   : symbole (ex: "NVDA")
+            side     : "buy" ou "sell"
+            prob     : probabilité de succès (0–1)
+            model    : nom du modèle
+            features : dict des features importantes {nom: valeur}
+            kelly_f  : fraction Kelly calculée
+            notional : montant prévu
+        """
+        color = _COLOR["buy"] if side.lower() == "buy" else _COLOR["sell"]
+        emoji = "🟢" if side.lower() == "buy" else "🔴"
+        side_label = side.upper()
+
+        fields = [
+            {"name": "Probabilité", "value": f"**{prob:.1%}**", "inline": True},
+            {"name": "Modèle",      "value": model,             "inline": True},
+        ]
+        if kelly_f > 0:
+            fields.append({"name": "Kelly f*",  "value": f"{kelly_f:.3f}", "inline": True})
+        if notional > 0:
+            fields.append({"name": "Notionnel", "value": f"${notional:,.0f}", "inline": True})
+
+        if features:
+            top = sorted(features.items(), key=lambda x: abs(float(x[1])), reverse=True)[:6]
+            feat_str = "\n".join(f"`{k}`: {v:.3f}" for k, v in top)
+            fields.append({"name": "Features clés", "value": feat_str, "inline": False})
+
+        embed = {
+            "title":       f"{emoji} Signal {side_label} — {ticker}",
+            "description": f"Signal ML détecté sur **{ticker}**",
+            "color":       color,
+            "fields":      fields,
+            "footer":      {"text": f"ML Bot • {_now_str()}"},
+        }
+        log.info(f"[ALERT] Signal {side_label} {ticker} | prob={prob:.1%}")
+        _log_ml_signal({
+            "ts":      _now_str(),
+            "ticker":  ticker,
+            "side":    side,
+            "prob":    round(prob, 4),
+            "model":   model,
+            "kelly_f": round(kelly_f, 4),
+            "notional": round(notional, 2),
+            "status":  "signal",
+            "features": {k: round(float(v), 4) for k, v in (features or {}).items()},
+        })
+        return _send_embed(embed)
+
+    # ── Ordre exécuté ─────────────────────────────────────────────────────
+
+    def order_executed(self, result: dict) -> bool:
+        """
+        Alerte après exécution d'un ordre.
+
+        Args:
+            result : dict retourné par ExecutionEngine.execute_signal()
+        """
+        ticker  = result.get("ticker", "?")
+        side    = result.get("side", "buy")
+        broker  = result.get("broker", "?")
+        qty     = result.get("qty", 0)
+        entry   = result.get("entry_price", 0)
+        sl      = result.get("stop_loss", 0)
+        tp      = result.get("take_profit", 0)
+        notional = result.get("notional", 0)
+        dry_run = result.get("dry_run", False)
+
+        color    = _COLOR["buy"] if side == "buy" else _COLOR["sell"]
+        emoji    = "✅" if not dry_run else "🧪"
+        dry_tag  = " [DRY-RUN]" if dry_run else ""
+        sl_pct   = (sl / entry - 1) if entry > 0 and sl > 0 else 0
+        tp_pct   = (tp / entry - 1) if entry > 0 and tp > 0 else 0
+
+        fields = [
+            {"name": "Broker",  "value": broker.upper(), "inline": True},
+            {"name": "Côté",    "value": side.upper(),   "inline": True},
+            {"name": "Qté",     "value": str(qty),       "inline": True},
+            {"name": "Prix d'entrée", "value": f"${entry:,.2f}", "inline": True},
+            {"name": "Stop-loss",     "value": f"${sl:,.2f} ({sl_pct:+.1%})",  "inline": True},
+            {"name": "Take-profit",   "value": f"${tp:,.2f} ({tp_pct:+.1%})",  "inline": True},
+        ]
+        if notional:
+            fields.append({"name": "Notionnel", "value": f"${notional:,.0f}", "inline": True})
+
+        embed = {
+            "title":       f"{emoji} Ordre exécuté{dry_tag} — {ticker}",
+            "description": f"Ordre **{side.upper()}** sur **{ticker}** via {broker}",
+            "color":       color,
+            "fields":      fields,
+            "footer":      {"text": f"ML Bot • {_now_str()}"},
+        }
+        log.info(f"[ALERT] Ordre exécuté {side} {ticker} @ {entry:.2f}")
+        return _send_embed(embed)
+
+    # ── Stop touché / Take-profit ──────────────────────────────────────────
+
+    def stop_hit(
+        self,
+        ticker:    str,
+        stop_type: str,   # "stop_loss" ou "take_profit"
+        entry:     float,
+        exit_price: float,
+        pnl_pct:   float,
+    ) -> bool:
+        """
+        Alerte quand un stop-loss ou take-profit est déclenché.
+        """
+        if stop_type == "take_profit":
+            emoji, color, label = "🎯", _COLOR["buy"], "Take-profit atteint"
+        else:
+            emoji, color, label = "🛑", _COLOR["sell"], "Stop-loss déclenché"
+
+        pnl_str = f"{pnl_pct:+.2%}"
+        embed = {
+            "title":       f"{emoji} {label} — {ticker}",
+            "description": f"Position **{ticker}** fermée automatiquement",
+            "color":       color,
+            "fields": [
+                {"name": "Prix d'entrée", "value": f"${entry:,.2f}",    "inline": True},
+                {"name": "Prix de sortie","value": f"${exit_price:,.2f}","inline": True},
+                {"name": "P&L",           "value": pnl_str,             "inline": True},
+            ],
+            "footer": {"text": f"ML Bot • {_now_str()}"},
+        }
+        log.info(f"[ALERT] {label} {ticker} | P&L={pnl_str}")
+        return _send_embed(embed)
+
+    # ── Dérive d'allocation ────────────────────────────────────────────────
+
+    def allocation_drift(self, alerts: list[dict]) -> bool:
+        """
+        Alerte si des poches ont dérivé de leur allocation cible.
+
+        Args:
+            alerts : liste retournée par PortfolioTracker.check_allocation_drift()
+        """
+        if not alerts:
+            return False
+
+        lines = []
+        for a in alerts:
+            severity_emoji = "🔴" if a["severity"] == "CRITIQUE" else "🟡"
+            lines.append(
+                f"{severity_emoji} **{a['pocket']}** : "
+                f"{a['current']:.1%} vs cible {a['target']:.1%} "
+                f"(dérive {a['drift']:+.1%})"
+            )
+
+        embed = {
+            "title":       "⚖️ Dérive d'allocation détectée",
+            "description": "\n".join(lines),
+            "color":       _COLOR["warning"],
+            "footer":      {"text": f"ML Bot • {_now_str()}"},
+        }
+        log.warning(f"[ALERT] Dérive allocation : {len(alerts)} poche(s)")
+        return _send_embed(embed)
+
+    # ── Drawdown critique ─────────────────────────────────────────────────
+
+    def drawdown_alert(
+        self,
+        current_dd:    float,
+        threshold_dd:  float = -0.10,
+        portfolio_value: float = 0,
+    ) -> bool:
+        """
+        Alerte si le drawdown courant dépasse un seuil critique.
+        """
+        embed = {
+            "title":       "🚨 Drawdown critique",
+            "description": (
+                f"Le portefeuille a perdu **{current_dd:.1%}** depuis son pic.\n"
+                f"Seuil d'alerte : {threshold_dd:.1%}"
+            ),
+            "color": _COLOR["critical"],
+            "fields": [],
+            "footer": {"text": f"ML Bot • {_now_str()}"},
+        }
+        if portfolio_value > 0:
+            embed["fields"].append(
+                {"name": "Valeur courante", "value": f"${portfolio_value:,.0f}", "inline": True}
+            )
+        log.critical(f"[ALERT] Drawdown critique : {current_dd:.1%}")
+        return _send_embed(embed)
+
+    # ── Rapport quotidien ─────────────────────────────────────────────────
+
+    def daily_report(
+        self,
+        metrics:    dict,
+        allocation: Optional[dict] = None,
+        top_movers: Optional[list[dict]] = None,
+    ) -> bool:
+        """
+        Rapport quotidien de performance.
+
+        Args:
+            metrics    : dict de current_metrics() du PortfolioTracker
+            allocation : dict des poches {nom: {current_weight, target_weight}}
+            top_movers : list[{ticker, pnl_pct}] — top positions
+        """
+        val      = metrics.get("portfolio_value", 0)
+        day_ret  = metrics.get("daily_return", 0)
+        sharpe   = metrics.get("sharpe_30d", 0)
+        dd       = metrics.get("max_drawdown", 0)
+        tot_ret  = metrics.get("total_return_pct", 0)
+        n_snaps  = metrics.get("n_snapshots", 0)
+
+        day_emoji = "📈" if day_ret >= 0 else "📉"
+        color     = _COLOR["buy"] if day_ret >= 0 else _COLOR["sell"]
+
+        fields = [
+            {"name": "Valeur totale",  "value": f"**${val:,.0f}**",    "inline": True},
+            {"name": "Rendement J",    "value": f"{day_ret:+.2%}",      "inline": True},
+            {"name": "Retour total",   "value": f"{tot_ret:+.2f}%",     "inline": True},
+            {"name": "Sharpe 30j",     "value": f"{sharpe:.2f}",        "inline": True},
+            {"name": "Max Drawdown",   "value": f"{dd:.1%}",            "inline": True},
+            {"name": "Jours suivis",   "value": str(n_snaps),           "inline": True},
+        ]
+
+        if allocation:
+            alloc_lines = []
+            for name, data in allocation.items():
+                cur = data.get("current_weight", 0)
+                tgt = data.get("target_weight", 0)
+                drift = cur - tgt
+                drift_str = f"{drift:+.1%}" if abs(drift) > 0.02 else "✓"
+                alloc_lines.append(f"`{name[:12]}` {cur:.1%} (cible {tgt:.1%}) {drift_str}")
+            fields.append({
+                "name": "Allocation par poche",
+                "value": "\n".join(alloc_lines),
+                "inline": False,
+            })
+
+        if top_movers:
+            movers_lines = []
+            for pos in top_movers[:5]:
+                t   = pos.get("ticker", "?")
+                pnl = pos.get("pnl_pct", 0)
+                em  = "📈" if pnl >= 0 else "📉"
+                movers_lines.append(f"{em} **{t}** : {pnl:+.2%}")
+            fields.append({
+                "name": "Top positions",
+                "value": "\n".join(movers_lines) if movers_lines else "—",
+                "inline": False,
+            })
+
+        embed = {
+            "title":       f"{day_emoji} Rapport quotidien — {datetime.now().strftime('%d/%m/%Y')}",
+            "description": f"Performance du portefeuille ML",
+            "color":       color,
+            "fields":      fields,
+            "footer":      {"text": f"ML Bot • {_now_str()}"},
+        }
+        log.info(f"[ALERT] Rapport quotidien envoyé | J={day_ret:+.2%} | total={tot_ret:+.2f}%")
+        return _send_embed(embed)
+
+    # ── Erreur système ────────────────────────────────────────────────────
+
+    def system_error(self, module: str, error: str, context: str = "") -> bool:
+        """Alerte d'erreur système (module planté, API down, etc.)."""
+        desc = f"**Module :** `{module}`\n**Erreur :** {error}"
+        if context:
+            desc += f"\n**Contexte :** {context}"
+        embed = {
+            "title":       f"⚠️ Erreur système — {module}",
+            "description": desc,
+            "color":       _COLOR["critical"],
+            "footer":      {"text": f"ML Bot • {_now_str()}"},
+        }
+        log.error(f"[ALERT] Erreur système dans {module}: {error}")
+        return _send_embed(embed)
+
+    # ── Démarrage / arrêt ─────────────────────────────────────────────────
+
+    def bot_started(self, config_summary: Optional[dict] = None) -> bool:
+        """Notifie le démarrage du bot."""
+        desc = "Le bot ML est démarré et actif."
+        if config_summary:
+            desc += "\n\n**Config :**\n"
+            for k, v in config_summary.items():
+                desc += f"• {k}: {v}\n"
+        embed = {
+            "title":       "🚀 ML Bot démarré",
+            "description": desc,
+            "color":       _COLOR["info"],
+            "footer":      {"text": f"ML Bot • {_now_str()}"},
+        }
+        return _send_embed(embed)
+
+    def bot_stopped(self, reason: str = "Arrêt normal") -> bool:
+        """Notifie l'arrêt du bot."""
+        embed = {
+            "title":       "🛑 ML Bot arrêté",
+            "description": f"Raison : {reason}",
+            "color":       _COLOR["neutral"],
+            "footer":      {"text": f"ML Bot • {_now_str()}"},
+        }
+        return _send_embed(embed)
+
+
+# ── Point d'entrée ─────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    print("=" * 60)
+    print("  MLAlertSystem — Test (dry-run, aucun message envoyé)")
+    print("=" * 60)
+
+    # Test sans webhook (mode log seulement)
+    os.environ.pop("DISCORD_WEBHOOK_URL", None)
+    alerts = MLAlertSystem()
+
+    print("\n[1] Test signal BUY...")
+    alerts.signal(
+        ticker="NVDA", side="buy", prob=0.82, model="XGBoost",
+        features={"rsi": 32.1, "price_vs_ema200": -0.05, "vix": 18.2},
+        kelly_f=0.18, notional=850.0,
+    )
+    print("  OK (log only)")
+
+    print("\n[2] Test ordre exécuté...")
+    alerts.order_executed({
+        "ticker": "NVDA", "side": "buy", "broker": "alpaca",
+        "qty": 5, "entry_price": 170.0,
+        "stop_loss": 156.4, "take_profit": 197.0,
+        "notional": 850.0, "dry_run": True,
+    })
+    print("  OK (log only)")
+
+    print("\n[3] Test rapport quotidien...")
+    alerts.daily_report(
+        metrics={
+            "portfolio_value": 11250.0, "daily_return": 0.0082,
+            "sharpe_30d": 1.34, "max_drawdown": -0.043,
+            "total_return_pct": 12.5, "n_snapshots": 45,
+        },
+        allocation={
+            "passive_etf":   {"current_weight": 0.52, "target_weight": 0.50},
+            "active_stocks": {"current_weight": 0.23, "target_weight": 0.25},
+            "forex_options": {"current_weight": 0.15, "target_weight": 0.15},
+            "cash_reserve":  {"current_weight": 0.10, "target_weight": 0.10},
+        },
+    )
+    print("  OK (log only)")
+
+    print("\n✅ MLAlertSystem OK")

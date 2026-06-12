@@ -1,0 +1,128 @@
+# ============================================================
+# Configuration centrale du bot ML
+# ============================================================
+# Les clés API sont dans .env — jamais ici.
+
+# ── Portefeuille ────────────────────────────────────────────
+portfolio:
+  capital_eur: 10000
+  currency: EUR
+  pockets:
+    passive_etf:
+      weight: 0.50
+      rebalance_frequency: monthly
+    active_stocks:
+      weight: 0.25
+      hold_period_days: [30, 180]   # 1–6 mois
+    forex_options:
+      weight: 0.15
+      hold_period_days: [2, 14]     # swing H4–Daily
+    cash_reserve:
+      weight: 0.10
+
+# ── Gestion du risque ───────────────────────────────────────
+risk:
+  max_risk_per_trade:    0.02    # 2% capital par trade
+  stop_loss_stocks:      0.08    # –8% stop actions
+  stop_loss_forex_atr:   1.5     # –1.5× ATR stop forex
+  take_profit_rr:        2.0     # R/R minimum 2:1
+  max_drawdown_active:   0.20    # → mode observation au-delà
+  kelly_fraction:        0.25    # Kelly × 0.25 (conservateur)
+  max_concentration:     0.20    # 20% max par actif
+  max_correlation:       0.70    # corrélation max entre positions
+
+# ── Modèle ML ───────────────────────────────────────────────
+model:
+  signal_threshold:     0.65    # probabilité min pour signal valide
+  train_window_days:    504     # 2 ans d'entraînement
+  walk_forward_folds:   12      # folds de validation
+  retrain_frequency:    weekly  # fréquence de ré-entraînement
+
+# ── Univers de trading ──────────────────────────────────────
+universes:
+
+  # ETF passifs (poche DCA)
+  passive_etf:
+    - "SPY"     # S&P 500
+    - "QQQ"     # Nasdaq 100
+    - "IWDA.AS" # World MSCI (Euronext Amsterdam)
+    - "PANX.PA" # Nasdaq ETF (Paris)
+    - "GLD"     # Or
+
+  # Actions US actives
+  us_stocks:
+    - "NVDA"
+    - "MSFT"
+    - "GOOGL"
+    - "AMZN"
+    - "META"
+    - "AAPL"
+    - "TSLA"
+    - "AMD"
+    - "AVGO"
+    - "ASML"
+    - "TSM"
+
+  # CAC 40 (sélection)
+  cac40:
+    - "MC.PA"    # LVMH
+    - "TTE.PA"   # TotalEnergies
+    - "SAN.PA"   # Sanofi
+    - "AIR.PA"   # Airbus
+    - "OR.PA"    # L'Oréal
+    - "BNP.PA"   # BNP Paribas
+    - "KER.PA"   # Kering
+    - "DG.PA"    # Vinci
+    - "DSY.PA"   # Dassault Systèmes
+    - "CAP.PA"   # Capgemini
+
+  # Forex (via yfinance =X)
+  forex:
+    - "EURUSD=X"
+    - "GBPUSD=X"
+    - "USDJPY=X"
+    - "USDCHF=X"
+    - "AUDUSD=X"
+
+# ── Régime de marché (filtre VIX — ml/market_regime.py) ────
+regime:
+  vix_stress:        21      # VIX ≥ 21 → prudence : seuil prob +bonus, tailles réduites
+  vix_crise:         28      # VIX ≥ 28 → aucune nouvelle entrée (stops seulement)
+  stress_prob_bonus: 0.05    # +5 pts sur le seuil de probabilité en stress
+  stress_size_mult:  0.60    # tailles à 60% en stress
+
+# ── DCA poche passive (rééquilibrage automatique) ───────────
+dca:
+  enabled:       true
+  etf:           SPY        # ETF acheté pour combler la poche passive_etf
+  drift_min:     0.20       # déclenche si la poche est >20 pts sous sa cible (50%)
+  tranche_pct:   0.02       # 2% du capital Alpaca par jour maximum
+  stress_factor: 0.5        # demi-tranche en régime stress (accumulation prudente)
+
+# ── Données macro FRED ──────────────────────────────────────
+fred_series:
+  DGS10:    "Taux 10 ans US"
+  DGS2:     "Taux 2 ans US"
+  T10Y2Y:   "Spread 10Y-2Y"
+  CPIAUCSL: "CPI mensuel US"
+  VIXCLS:   "VIX (clôture)"
+  DTWEXBGS: "DXY Trade-Weighted USD"
+  UNRATE:   "Taux chômage US"
+  # NAPM (ISM Manufacturing PMI) retiré : série discontinuée sur FRED
+  FEDFUNDS: "Fed Funds Rate"
+
+# ── Data pipeline ───────────────────────────────────────────
+data:
+  cache_dir:        "data/cache"
+  cache_ttl_hours:  4           # données OHLCV : refresh après 4h
+  macro_ttl_hours:  24          # macro FRED : refresh quotidien
+  default_period:   "2y"        # historique par défaut
+  intraday_interval: "1d"       # granularité principale
+  anomaly_zscore:   5.0         # seuil z-score pour anomalie
+
+# ── Logging ─────────────────────────────────────────────────
+logging:
+  level: INFO
+  dir:   "logs"
+  max_bytes:    10485760   # 10 MB
+  backup_count: 5
