@@ -26,6 +26,9 @@ try:
 except Exception:
     pass
 
+from log_setup import setup_logging
+log = setup_logging("main")   # logs/main.log rotatif + console
+
 import alpaca_stream   # démarre le WebSocket Alpaca en arrière-plan
 from config import NOTIFY, STOCKS, WATCHLISTS
 from price_monitor     import check_price_change, get_pct_change
@@ -55,8 +58,8 @@ def _run_whale_scan_bg() -> None:
         print("  🐋 Scan whales 13F lancé en arrière-plan (SEC EDGAR)...")
         res = whale_tracker.run_scan(quiet=False)
         print(f"  🐋 Whales : {res['updated']} dépôt(s) mis à jour, {res['alerts']} alerte(s)")
-    except Exception as e:
-        print(f"  [ERREUR] Scan whales : {e}")
+    except Exception:
+        log.exception("Scan whales 13F en échec")
 
 
 # ── Vérification temps réel (chaque passage) ─────────────────
@@ -152,9 +155,9 @@ def run_fast_checks() -> list[dict]:
     if ok:
         for a in price_alerts + volume_alerts + vix_alerts:
             mark_sent(a)
-        print(f"  ✅ Discord — {total} alerte(s)")
+        log.info(f"Alertes traitées : {total} (prix/volume/vix)")
     else:
-        print("  ⚠️  Échec Discord — alertes non marquées, seront renvoyées")
+        log.warning("Échec Discord — alertes non marquées, seront renvoyées")
 
     return price_alerts + volume_alerts + vix_alerts
 
@@ -231,9 +234,9 @@ def run_slow_checks() -> list[dict]:
             mark_sent(a)
         if concentration:
             mark_sent(concentration)
-        print(f"  ✅ Discord — {total} alerte(s)")
+        log.info(f"Alertes traitées : {total} (technique/insiders/cluster)")
     else:
-        print("  ⚠️  Échec Discord — alertes non marquées, seront renvoyées")
+        log.warning("Échec Discord — alertes non marquées, seront renvoyées")
 
     return insider_alerts + cluster_alerts + technical_alerts
 
@@ -281,8 +284,8 @@ def main():
         try:
             fast_alerts = run_fast_checks()
             all_alerts.extend(fast_alerts)
-        except Exception as e:
-            print(f"  [ERREUR] Fast checks : {e}")
+        except Exception:
+            log.exception("Fast checks en échec")
 
         # ── Journalier : seulement si 60 min écoulées ────────
         now = datetime.now()
@@ -293,15 +296,15 @@ def main():
                 all_alerts.extend(slow_alerts)
                 next_slow = now + SLOW_CHECK_INTERVAL
                 print(f"  Prochaine vérif. journalière : {next_slow.strftime('%H:%M:%S')}")
-            except Exception as e:
-                print(f"  [ERREUR] Slow checks : {e} — réessai dans 60 min")
+            except Exception:
+                log.exception("Slow checks en échec — réessai dans 60 min")
 
         # ── Résumé journalier (1×/jour après la clôture US, tampon interne) ─
         try:
             import daily_summary
             daily_summary.maybe_send()
-        except Exception as e:
-            print(f"  [ERREUR] Résumé journalier : {e}")
+        except Exception:
+            log.exception("Résumé journalier en échec")
 
         # ── Suivi whales (13F SEC) : une fois par jour, en arrière-plan ────
         today_str = datetime.now().strftime("%Y-%m-%d")
@@ -316,8 +319,8 @@ def main():
                 trades = auto_execute(all_alerts)
                 if trades:
                     print(f"  🤖 Trading — {len(trades)} ordre(s) passé(s)")
-            except Exception as e:
-                print(f"  [ERREUR] Trading : {e}")
+            except Exception:
+                log.exception("Trading auto en échec")
 
         # Petite pause pour ne pas écraser les logs
         time.sleep(2)

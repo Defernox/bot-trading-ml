@@ -1306,9 +1306,9 @@ setInterval(updateClock, 1000); updateClock();
 // TICKER BAR
 // ══════════════════════════════════════════════════════════════
 let _tapeTickers = '';   // signature de la dernière construction (liste de tickers)
-async function refreshTickerBar() {
+async function refreshTickerBar(pre = null) {
   try {
-    const d = await fetch('/api/ticker-bar').then(r => r.json());
+    const d = pre || await fetch('/api/ticker-bar').then(r => r.json());
     if (!d.tickers?.length) return;
     const tape = document.getElementById('ticker-tape');
     const sig = d.tickers.map(t => t.ticker).join(',');
@@ -1345,9 +1345,9 @@ async function refreshDashboard() {
   await Promise.all([loadDashboardStats(), loadPortfolioMetrics(), loadTopMovers('up'), loadRecentAlerts()]);
 }
 
-async function loadAlertStats() {
+async function loadAlertStats(pre = null) {
   try {
-    const d = await fetch('/api/alerts/stats').then(r => r.json());
+    const d = pre || await fetch('/api/alerts/stats').then(r => r.json());
     const tot = d.total_today ?? '—'; const crit = d.critical_today ?? '—';
     document.getElementById('kpi-alerts-count').textContent = tot;
     document.getElementById('kpi-alerts-critical').textContent = crit;
@@ -1364,10 +1364,10 @@ async function loadAlertStats() {
   } catch {}
 }
 
-async function loadDashboardStats() {
-  await loadAlertStats();
+async function loadDashboardStats(preSummary = null, preStats = null) {
+  await loadAlertStats(preStats);
   try {
-    const d = await fetch('/api/portfolio/summary').then(r => r.json());
+    const d = preSummary || await fetch('/api/portfolio/summary').then(r => r.json());
     const val = d.portfolio_value;
     document.getElementById('kpi-portfolio').textContent = val != null ? '$' + val.toLocaleString('fr-FR', { maximumFractionDigits: 0 }) : '—';
     // Détail par broker (Alpaca + IBKR)
@@ -1406,9 +1406,9 @@ async function loadDashboardStats() {
   } catch {}
 }
 
-async function loadPortfolioMetrics() {
+async function loadPortfolioMetrics(pre = null) {
   try {
-    const d = await fetch('/api/portfolio/metrics').then(r => r.json());
+    const d = pre || await fetch('/api/portfolio/metrics').then(r => r.json());
     const alloc = d.allocation || {};
     const allocColors = { passive_etf:'var(--cyan)', active_stocks:'var(--amber)', forex_options:'var(--purple)', cash_reserve:'var(--text-3)' };
     const allocLabels = { passive_etf:'ETF Passif', active_stocks:'Actions Actives', forex_options:'Forex / Options', cash_reserve:'Cash Réserve' };
@@ -1433,9 +1433,9 @@ async function loadPortfolioMetrics() {
   } catch {}
 }
 
-async function loadTopMovers(direction = 'up') {
+async function loadTopMovers(direction = 'up', pre = null) {
   try {
-    const d = await fetch(`/api/top-movers?direction=${direction}`).then(r => r.json());
+    const d = pre || await fetch(`/api/top-movers?direction=${direction}`).then(r => r.json());
     const movers = d.movers || [];
     if (!movers.length) { document.getElementById('top-movers-list').innerHTML = '<div class="empty-state">Chargement…</div>'; return; }
     const maxAbs = Math.max(...movers.map(m => Math.abs(m.change_pct||0)), 1);
@@ -1907,16 +1907,21 @@ document.addEventListener('DOMContentLoaded', async () => {
   const _doRefresh = async () => {
     _tick++;
     try {
-      refreshTickerBar();          // barre de prix
-      loadDashboardStats();        // KPI portefeuille : P&L, cash, positions (LIVE)
+      // UNE requête agrégée (/api/dashboard-state) remplace ticker-bar +
+      // portfolio/summary + alerts/stats + top-movers (+ metrics 1 tick/4).
+      const wantMetrics = (_tick % 4 === 0) && _activePage === 'dashboard';
+      const st = await fetch(`/api/dashboard-state?movers=${_activePage === 'dashboard'}&metrics=${wantMetrics}`)
+        .then(r => r.json());
+      refreshTickerBar(st.ticker_bar);
+      loadDashboardStats(st.summary, st.alerts_stats);
       // Rafraîchir les données de la page active
       if (_activePage === 'trading') loadTrading();
       else if (_activePage === 'ml') loadML();
-      else if (_activePage === 'dashboard') { loadTopMovers('up'); }
-      // Moins fréquent (toutes les ~32 s) : alertes, statut process, courbe, métriques
+      else if (_activePage === 'dashboard') { loadTopMovers('up', st.movers_up); }
+      // Moins fréquent (toutes les ~32 s) : statut process, courbe, métriques
       if (_tick % 4 === 0) {
-        loadAlertStats(); loadProcessStatus();
-        if (_activePage === 'dashboard') { loadPortfolioMetrics(); loadRecentAlerts(); }
+        loadProcessStatus();
+        if (_activePage === 'dashboard') { loadPortfolioMetrics(st.metrics); loadRecentAlerts(); }
       }
       // Macro FRED toutes les ~5 min (cache serveur 30 min de toute façon)
       if (_tick % 40 === 0) loadMacroBand();

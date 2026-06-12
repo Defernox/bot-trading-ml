@@ -19,6 +19,9 @@ import uvicorn
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from log_setup import setup_logging
+setup_logging("dashboard")   # logs/dashboard.log rotatif (capte aussi uvicorn)
+
 import alert_db           # SQLite — alertes
 import alpaca_stream      # Cache prix temps réel
 from config import WATCHLISTS, STOCKS, THRESHOLDS
@@ -32,6 +35,10 @@ OLLAMA_URL       = "http://localhost:11434/api/chat"
 OLLAMA_MODEL     = "llama3.2"
 
 app = FastAPI(title="Market Dashboard")
+
+# Compression des réponses JSON (~70-80 % de réduction sur les payloads)
+from fastapi.middleware.gzip import GZipMiddleware
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 # ── Cache TTL simple (évite les recalculs coûteux sur chaque requête) ────────
 _TTL_CACHE: dict[str, tuple] = {}   # key → (result, timestamp)
@@ -661,6 +668,26 @@ def _build_all_movers() -> dict:
     return {"all": movers}
 
 
+@app.get("/api/dashboard-state")
+async def get_dashboard_state(movers: bool = True, metrics: bool = False):
+    """
+    Endpoint AGRÉGÉ pour le refresh 8 s : remplace 3-5 requêtes par UNE.
+    Sert les mêmes caches SWR que les routes unitaires (zéro coût additionnel).
+      ?metrics=true ajoute portfolio/metrics (utile 1 tick sur 4 côté client).
+    """
+    ticker_bar, summary, stats = await asyncio.gather(
+        _cached_swr("ticker_bar", 5.0, _build_ticker_bar),
+        _cached_swr("portfolio_summary", 5.0, _build_portfolio_summary),
+        asyncio.to_thread(alert_db.get_stats),   # SQLite hors boucle
+    )
+    out = {"ticker_bar": ticker_bar, "summary": summary, "alerts_stats": stats}
+    if movers:
+        out["movers_up"] = await get_top_movers("up")
+    if metrics:
+        out["metrics"] = await get_portfolio_metrics()
+    return out
+
+
 @app.get("/api/top-movers")
 async def get_top_movers(direction: str = "up", n: int = 8):
     """
@@ -987,5 +1014,8 @@ if __name__ == "__main__":
     print("=" * 50)
     print(f"  Market Dashboard — http://localhost:{port}")
     print("=" * 50)
-    uvicorn.run("app:app", host="0.0.0.0", port=port, reload=False,
+    # 127.0.0.1 par défaut : le dashboard n'a PAS d'authentification — ne
+    # l'exposer sur le LAN (DASHBOARD_HOST=0.0.0.0) qu'en connaissance de cause.
+    host = os.getenv("DASHBOARD_HOST", "127.0.0.1")
+    uvicorn.run("app:app", host=host, port=port, reload=False,
                 app_dir=os.path.dirname(__file__))

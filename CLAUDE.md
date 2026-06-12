@@ -18,6 +18,8 @@ en entier systématiquement — y chercher (Grep) la section utile.
 TOUJOURS `venv\Scripts\python.exe` (jamais `python` global). Lancer pytest depuis la racine du projet.
 
 ## Règles dures
+- JAMAIS de remplacement regex PowerShell sur les .py (Get-Content lit en ANSI →
+  réécriture casse l'UTF-8/accents). Toujours l'outil Edit. (Incident du 12/06.)
 - Le bot tourne souvent EN LIVE (paper) : ne jamais tuer ses process sans demander ;
   vérifier les verrous avec `Get-NetTCPConnection -LocalPort 47791,47792`.
 - 4 tests `test_single_instance` échouent quand le bot tourne (verrous pris) — normal.

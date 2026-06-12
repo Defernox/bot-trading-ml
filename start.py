@@ -43,6 +43,8 @@ _CHILD_ENV = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
 # WebSocket ("connection limit exceeded" en boucle), le port 8000 est pris
 # (dashboard en boucle de crash) et IBKR refuse le clientId déjà utilisé.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from log_setup import setup_logging
+log = setup_logging("start")   # logs/start.log : historique crashs/relances
 from single_instance import acquire as _acquire_lock
 
 _STACK_LOCK = _acquire_lock("market_agent")
@@ -134,17 +136,17 @@ while True:
             restart_times[name] = now
 
             if restart_counts[name] > MAX_RESTARTS_WINDOW:
-                print(f"\n🛑 {name} a planté {restart_counts[name]} fois en "
-                      f"<{RESTART_WINDOW_SEC}s — relance suspendue 5 min "
-                      f"(vérifiez les logs). Les autres processus continuent.")
+                log.error(f"{name} a planté {restart_counts[name]} fois en "
+                          f"<{RESTART_WINDOW_SEC}s — relance suspendue 5 min. "
+                          f"Les autres processus continuent.")
                 time.sleep(300)
                 restart_counts[name] = 0
                 continue
 
-            print(f"\n⚠️  {name} s'est arrêté (code {p.returncode}) — "
-                  f"relance #{restart_counts[name]}...")
+            log.warning(f"{name} s'est arrêté (code {p.returncode}) — "
+                        f"relance #{restart_counts[name]}")
             _, cmd = PROCESSES[i]
             new_p = subprocess.Popen(cmd, cwd=BASE, env=_CHILD_ENV)
             procs[i] = (name, new_p)
-            print(f"  ✅ {name} relancé (PID {new_p.pid})")
+            log.info(f"{name} relancé (PID {new_p.pid})")
     time.sleep(10)
