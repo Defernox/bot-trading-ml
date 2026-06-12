@@ -473,6 +473,16 @@ class MLBot:
 
         if result.get("status") in _OK_STATUSES:
             self.alerts.order_executed(result)
+            # Trade log (page Ordres du dashboard) : avant, seul le système à
+            # règles (mort) y écrivait → l'historique semblait gelé.
+            if not self.dry_run:
+                try:
+                    from trading_engine import log_trade
+                    log_trade(ticker, order.side, order.notional,
+                              score=int(prob * 100), order=result,
+                              ia_reason=f"Bot ML ({broker})")
+                except Exception:
+                    log.debug("trade_log non mis à jour", exc_info=True)
             # Décrémenter le budget du BON broker (anti sur-engagement, par compte)
             if hasattr(self, "_cycle_cash_by_broker"):
                 self._cycle_cash_by_broker[broker] = \
