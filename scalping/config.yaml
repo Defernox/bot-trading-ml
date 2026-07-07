@@ -1,0 +1,82 @@
+# =====================================================================
+# scalping/config.yaml — Bot intraday actions US (paper-only)
+# Toutes les règles de la stratégie sont ici : le code ne contient
+# aucun nombre magique. Timeframe : barres 1 minute (Alpaca, flux IEX).
+# =====================================================================
+
+meta:
+  name: "Scalping intraday actions US"
+  version: 1
+  timezone: "America/New_York"
+
+universe:
+  # Méga-caps + ETF ultra-liquides uniquement : spreads ~1-3 bps.
+  # Le scalping est impossible sur des titres peu liquides.
+  tickers: [SPY, QQQ, AAPL, MSFT, NVDA, AMD, TSLA, META, AMZN, GOOGL]
+
+data:
+  feed: iex                       # plan Alpaca gratuit (≈2-3 % du volume total :
+                                  # volumes partiels → jamais de filtre en volume absolu)
+  start: "2021-06-01"             # profondeur max de l'historique 1-min IEX
+  cache_dir: "data/scalping_cache"
+
+session:
+  open: "09:30"                   # heures New York
+  close: "16:00"
+  entry_cutoff: "11:00"           # aucune NOUVELLE entrée après — le backtest montre
+                                  # zéro edge sur les entrées 11h-12h
+  force_flat: "15:55"             # tout est liquidé ici : AUCUNE position overnight
+
+costs:
+  # Par côté (entrée puis sortie) : demi-spread + slippage.
+  # 3 bps = 0.03 % — hypothèse réaliste pour ces méga-caps en 1-min.
+  # Le critère d'acceptation « cost_x2 » vérifie que l'edge survit à 6 bps.
+  cost_bps_per_side: 3
+
+risk:
+  start_equity: 100000
+  risk_per_trade_pct: 0.5         # % de l'equity risqué entre entrée et stop
+  max_position_pct: 25            # notionnel max d'UNE position (% equity)
+  max_concurrent: 3               # positions simultanées max
+  daily_stop_pct: 2.0             # perte journalière → tout couper + plus d'entrées
+  sides: [long, short]            # le scalping se joue dans les deux sens
+
+# ------ Setup A : ORB (Opening Range Breakout) ------------------------
+# Range des `or_minutes` premières minutes ; on prend la cassure.
+orb:
+  enabled: true
+  or_minutes: 15
+  min_or_pct: 0.10                # range d'ouverture min (% du prix) : évite les jours morts
+  max_or_pct: 1.50                # range max : évite les jours de folie (gaps news)
+  min_or_bars_frac: 0.6           # couverture minimale du range en barres (trous IEX)
+  stop_frac: 1.0                  # stop = extrémité opposée du range (ORB classique ;
+                                  # 0.5 = mi-range → coûts trop lourds en R, cf. README)
+  tp_r: 1.5                       # objectif en multiples du risque (R)
+  one_per_day: true               # une seule cassure jouée par ticker et par jour
+  vwap_filter: false              # cassure jouée uniquement dans le sens de la VWAP (effet nul mesuré)
+  min_relvol: 1.5                 # volume d'ouverture ≥ 1.5× médiane 20 j — « stock in play »
+  min_gap_pct: 0.5                # gap d'ouverture ≥ 0.5 % — « stock in play »
+
+# ------ Setup B : retour à la VWAP (mean reversion) --------------------
+# Prix étiré à z écarts-types de la VWAP de séance → retour vers la VWAP.
+# DÉSACTIVÉ : PnL brut NÉGATIF (−7 411 $ avant coûts, backtest 2021-2026) —
+# le signal n'existe pas sur cet univers/timeframe. Voir README §Validation.
+vwap_reversion:
+  enabled: false
+  start_after: "10:00"            # laisser l'ouverture se calmer
+  z_entry: 2.0                    # déclenchement à ±2 sigma de la VWAP
+  z_window: 60                    # barres pour l'écart-type de la déviation
+  stop_atr: 1.5                   # stop en multiples d'ATR intraday
+  atr_period: 20                  # ATR en barres 1-min (recalculé chaque jour)
+  max_trades_per_day: 2           # par ticker
+
+# ------ Critères d'acceptation (sinon itérer, ne PAS déployer) ---------
+acceptance:
+  min_sharpe: 1.0
+  max_dd_pct: 15
+  min_profit_factor: 1.3
+  min_trades: 500                 # significativité statistique
+  cost_x2_min_pf: 1.1             # PF avec coûts doublés (6 bps/côté)
+
+live:
+  enabled: false                  # VERROUILLÉ — voir README (règle PDT : 25 000 $ min)

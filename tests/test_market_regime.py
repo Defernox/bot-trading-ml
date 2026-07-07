@@ -86,14 +86,17 @@ from ml_bot import MLBot   # noqa: E402
 
 
 def _dummy(tmp_path, *, regime="stress", enabled=True, dry_run=False,
-           cash=90_000.0):
+           cash=90_000.0, dca_extra=None):
     """Objet minimal portant tout ce que _maybe_dca consulte."""
     class D:
         pass
     d = D()
+    dca = {"enabled": enabled, "etf": "SPY", "drift_min": 0.20,
+           "tranche_pct": 0.02, "stress_factor": 0.5, "min_days_between": 3}
+    if dca_extra:
+        dca.update(dca_extra)
     d.cfg = {
-        "dca": {"enabled": enabled, "etf": "SPY", "drift_min": 0.20,
-                "tranche_pct": 0.02, "stress_factor": 0.5},
+        "dca": dca,
         "portfolio": {"pockets": {"passive_etf": {"weight": 0.50}}},
     }
     d._regime = market_regime.get_regime(
@@ -148,14 +151,38 @@ class TestDCA:
             MLBot._maybe_dca(d, _SNAPSHOT)
         order.assert_not_called()
 
-    def test_one_tranche_per_day(self, tmp_path):
-        from datetime import datetime, timezone
-        d = _dummy(tmp_path)
-        d._DCA_STAMP.write_text(datetime.now(timezone.utc).date().isoformat())
+    def test_spacing_blocks_within_min_days(self, tmp_path):
+        from datetime import datetime, timezone, timedelta
+        d = _dummy(tmp_path)   # min_days_between=3
+        recent = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+        d._DCA_STAMP.write_text(recent)
         with patch("trading_engine.is_market_open", return_value=True), \
              patch("trading_engine.place_simple_order") as order:
             MLBot._maybe_dca(d, _SNAPSHOT)
-        order.assert_not_called()
+        order.assert_not_called()   # 1 jour < 3 → bloqué
+
+    def test_spacing_allows_after_min_days(self, tmp_path):
+        from datetime import datetime, timezone, timedelta
+        d = _dummy(tmp_path)
+        old = (datetime.now(timezone.utc).date() - timedelta(days=4)).isoformat()
+        d._DCA_STAMP.write_text(old)
+        with patch("trading_engine.is_market_open", return_value=True), \
+             patch("trading_engine.place_simple_order", return_value={"id": "ok"}) as order:
+            MLBot._maybe_dca(d, _SNAPSHOT)
+        order.assert_called()       # 4 jours ≥ 3 → autorisé
+
+    def test_multi_etf_split(self, tmp_path):
+        d = _dummy(tmp_path, regime="normal", cash=100_000.0,
+                   dca_extra={"etfs": {"SPY": 0.45, "QQQ": 0.30, "VT": 0.25}})
+        with patch("trading_engine.is_market_open", return_value=True), \
+             patch("trading_engine.place_simple_order", return_value={"id": "ok"}) as order:
+            MLBot._maybe_dca(d, _SNAPSHOT)
+        # tranche = 100k × 2% = 2000 → réparti 900/600/500
+        legs = {c.args[0]: c.args[2] for c in order.call_args_list}
+        assert legs["SPY"] == pytest.approx(900.0)
+        assert legs["QQQ"] == pytest.approx(600.0)
+        assert legs["VT"] == pytest.approx(500.0)
+        assert order.call_count == 3
 
     def test_no_dca_when_pocket_near_target(self, tmp_path):
         d = _dummy(tmp_path)

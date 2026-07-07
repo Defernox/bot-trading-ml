@@ -96,11 +96,15 @@ regime:
 
 # ── DCA poche passive (rééquilibrage automatique) ───────────
 dca:
-  enabled:       true
-  etf:           SPY        # ETF acheté pour combler la poche passive_etf
-  drift_min:     0.20       # déclenche si la poche est >20 pts sous sa cible (50%)
-  tranche_pct:   0.02       # 2% du capital Alpaca par jour maximum
-  stress_factor: 0.5        # demi-tranche en régime stress (accumulation prudente)
+  enabled:          true
+  etfs:                     # répartition de la tranche (ETF Alpaca, somme ≈ 1)
+    SPY: 0.45               #   S&P 500 (large cap US)
+    QQQ: 0.30               #   Nasdaq 100 (tech/croissance)
+    VT:  0.25               #   actions monde (diversification globale, ~IWDA)
+  drift_min:        0.20    # déclenche si la poche est >20 pts sous sa cible (50%)
+  tranche_pct:      0.02    # 2% du capital Alpaca par tranche
+  stress_factor:    0.5     # demi-tranche en régime stress (accumulation prudente)
+  min_days_between: 3       # espacement min (jours) entre 2 tranches — plus quotidien
 
 # ── Données macro FRED ──────────────────────────────────────
 fred_series:
@@ -144,9 +148,10 @@ watchlists:
   matieres_premieres: [CCJ, FCX, ALB, RIO, BHP, MP]
   energie_ia: [VRT, ETN, CEG, VST, NEE, GEV]
   indices_etf: [SPY, RSP, QQQ, BRK-B]
+  allocation_etf: [IEF, TLT, GLD, DBC]   # cœur diversifié de l'allocateur (oblig. / or / matières 1res)
 
 # Tickers sans insiders (ETFs et indices)
-etf_no_insider: [SPY, QQQ, RSP, IWM, DIA, VTI, VOO, GLD, SLV, GEV]
+etf_no_insider: [SPY, QQQ, RSP, IWM, DIA, VTI, VOO, GLD, SLV, GEV, IEF, TLT, DBC]
 
 # Seuils d'alerte
 thresholds:
@@ -171,19 +176,32 @@ thresholds:
 # TOUT le reste (prix, volumes, signaux techniques, insiders unitaires) va
 # dans alerts.db (dashboard) et dans le RÉSUMÉ JOURNALIER de clôture.
 notify:
-  # Types d'alerte autorisés à pousser sur Discord immédiatement.
-  # PRIX / VOLUME / TECHNIQUE / INSIDER absents = résumé du soir uniquement.
-  push_types: [ML, MOMENTUM, IBKR, WHALE, MARCHE, CLUSTER, VIX, RESUME, SYSTEME]
+  # ── Schéma à 3 niveaux (refonte 17/06) ──────────────────────────────────
+  # 1) TEMPS RÉEL  : seuls realtime_types poussent un message Discord immédiat.
+  # 2) DIGEST      : tout le reste est persisté (dashboard) et regroupé dans un
+  #                  message HORAIRE (heures de marché) — fini le spam.
+  # 3) RÉCAP       : bilan complet à la clôture (daily_summary).
+  push_types:     [ORDRE, STOP, SYSTEME, RESUME, DIGEST]   # gate de send_custom_alert
+  realtime_types: [ORDRE, STOP, SYSTEME]                   # poussés instantanément
 
-  # Filtres de pertinence (évitent aussi de polluer le résumé)
+  # Filtres de pertinence (évitent de polluer même le digest)
   price_rel_market_pct: 2.0     # alerte PRIX si |ticker% − SPY%| ≥ 2 pts
   price_abs_pct: 4.0            # ...ou mouvement absolu ≥ 4 %
   market_move_pct: 1.5          # |SPY| ≥ 1.5 % → UNE alerte MARCHE globale
 
-  # Résumé journalier à la clôture US (16h00 ET = 22h00 Paris l'été)
+  # Digest groupé (signaux ML, mouvements, P&L, régime) — 1 message/heure
+  digest:
+    enabled: true
+    every_minutes: 60
+    market_hours_only: true     # uniquement pendant la séance US (sinon silence)
+
+  # Récap journalier à la clôture US (16h00 ET = 22h00 Paris l'été)
   daily_summary:
     enabled: true
     after_close_minutes: 10     # envoi ~16h10 ET, le temps que tout se fige
+
+  # Seuils d'alerte SYSTÈME (fichiers d'état emballés → détection précoce)
+  state_file_max_mb: 50         # un JSON d'état au-delà = anomalie → alerte
 
 surveillance:
   insider_lookback_days: 3

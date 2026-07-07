@@ -28,11 +28,16 @@ regime:
   sma_fast: 50
   sma_slow: 200
   vix_bull_max: 22.0           # BULL exige VIX < 22
-  vix_riskoff: 26.0            # VIX >= 26 → RISK_OFF (28 → 26 : choisi par les
-                               # 11 fenêtres du walk-forward à l'unanimité, 11/06/2026)
+  vix_riskoff: 23.0            # VIX >= 23 → RISK_OFF (26 → 23 : dé-risquage plus tôt,
+                               # validé 20/06/2026 — meilleur Sharpe ET rendement, DD stable).
+                               # Historique : 28 → 26 le 11/06 (walk-forward unanime).
   hysteresis_days: 3           # changement validé après N clôtures consécutives
   exposure_cap:                # exposition max du portefeuille par régime
-    BULL: 1.00
+    BULL: 0.80                 # 1.00 → 0.80 : objectif « risque maîtrisé » (validé 20/06/2026).
+                               # DD plein historique 16.8 % → 9.8 %, Calmar 0.48 → 0.76, à
+                               # rendement quasi égal ; gain robuste 11/15 ans + les 2 moitiés.
+                               # Plateau stable 0.76-0.82 (≥0.84 = perdu). Coût : un peu d'upside
+                               # en marché haussier calme. PAPER-ONLY (Sharpe ~0.6 < 1).
     NEUTRE: 0.60
     RISK_OFF: 0.25
   neutral_size_mult: 0.75      # NEUTRE : nouvelles entrées à taille réduite de 25 %

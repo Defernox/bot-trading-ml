@@ -196,11 +196,24 @@ def _ensure_refresher() -> None:
             _refresher_started = True
 
 
+_DISCONNECTED = {
+    "connected": False, "net_liquidation": 0.0, "cash": 0.0, "available": 0.0,
+    "currency": "", "positions": [], "n_positions": 0, "warming_up": True,
+}
+
+
 def get_account(force: bool = False) -> dict:
     """
-    Retourne l'état du compte IBKR. Quasi toujours NON BLOQUANT : lit le cache
-    tenu à jour par un thread de fond. Seul le tout premier appel (cache vide)
-    fait une requête synchrone pour renvoyer la vraie valeur immédiatement.
+    Retourne l'état du compte IBKR. TOUJOURS NON BLOQUANT (sauf force=True) :
+    lit le cache tenu à jour par le thread de fond. Si le cache est encore vide
+    (tout premier appel, ou IBKR injoignable), renvoie immédiatement un état
+    "déconnecté/en chauffe" SANS tenter de se connecter — c'est le thread de fond,
+    rate-limité (cooldown 120 s), qui établit/réessaie la connexion.
+
+    ⚠️ Ne JAMAIS reconnecter dans le chemin requête : sinon, quand IBKR est down,
+    chaque appel dashboard déclenchait un connect synchrone (timeout 4 s) qui
+    contournait le cooldown → tempête de connexions (clientId 9 already in use) →
+    dashboard lent + crash. (Incident du 16/06.)
     {"connected": bool, "net_liquidation": float, "cash": float, ...}
     """
     _ensure_refresher()
@@ -208,9 +221,7 @@ def get_account(force: bool = False) -> dict:
         return _refresh_once()
     with _lock:
         cached = _cache["data"]
-    if cached is not None:
-        return cached
-    return _refresh_once()   # premier appel : peuple le cache (sync, une seule fois)
+    return cached if cached is not None else dict(_DISCONNECTED)
 
 
 def is_available() -> bool:

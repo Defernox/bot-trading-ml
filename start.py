@@ -1,9 +1,13 @@
 """
-Lanceur unique — démarre les 4 processus en parallèle :
-  - main.py        : agent de surveillance + trading (règles + alertes)
-  - discord_bot.py : bot Discord + analyse Ollama
+Lanceur unique — démarre les 3 processus en parallèle :
+  - main.py        : agent de surveillance + alertes
   - dashboard/app.py : interface web (localhost:8000)
   - ml_bot.py      : bot ML (signaux XGBoost, dual-broker, risk manager)
+
+NB (07/07/2026) : discord_bot.py (fils « Analyse IA » Ollama sous chaque notif)
+est retiré du lanceur — depuis la refonte notifs du 17/06 il ne faisait que
+paraphraser des messages déjà pédagogiques. Le fichier reste sur disque ;
+l'analyse IA à la demande vit dans l'onglet « IA Chat » du dashboard.
 
 Lancement :
     python start.py                    # tous les processus
@@ -67,7 +71,6 @@ args = parser.parse_args()
 # ── Processus à lancer ─────────────────────────────────────────────────────────
 PROCESSES = [
     ("Agent surveillance", [PY, os.path.join(BASE, "main.py")]),
-    ("Bot Discord",        [PY, os.path.join(BASE, "discord_bot.py")]),
     ("Dashboard web",      [PY, os.path.join(BASE, "dashboard", "app.py")]),
 ]
 

@@ -18,11 +18,14 @@ from ml.alert_system import MLAlertSystem, _send_embed
 
 @pytest.fixture(autouse=True)
 def no_real_requests(monkeypatch):
-    """Intercepte toutes les requêtes HTTP — pas d'appels Discord réels."""
+    """Intercepte toutes les requêtes HTTP — pas d'appels Discord réels.
+    Neutralise aussi la persistance SQLite (sinon les tests polluent alerts.db
+    avec de fausses alertes visibles sur le dashboard)."""
     mock_response = MagicMock()
     mock_response.raise_for_status = MagicMock()
-    monkeypatch.setattr("requests.post", MagicMock(return_value=mock_response))
+    monkeypatch.setattr("http_client.post", MagicMock(return_value=mock_response))
     monkeypatch.setattr(alert_module, "WEBHOOK_URL", "https://discord.fake/webhook")
+    monkeypatch.setattr(alert_module, "_persist_db", lambda *a, **k: None)
     return mock_response
 
 
@@ -46,14 +49,14 @@ class TestSendEmbed:
     def test_returns_false_on_network_error(self, monkeypatch):
         import requests
         monkeypatch.setattr(
-            "requests.post",
+            "http_client.post",
             MagicMock(side_effect=requests.RequestException("connection error"))
         )
         result = _send_embed({"title": "Test"})
         assert result is False
 
     def test_payload_contains_embed(self):
-        with patch("requests.post") as mock_post:
+        with patch("http_client.post") as mock_post:
             mock_post.return_value.raise_for_status = MagicMock()
             embed = {"title": "Test", "color": 0x58A6FF}
             _send_embed(embed)
@@ -78,48 +81,41 @@ class TestSignal:
         result = alerts.signal(ticker="AAPL", side="sell", prob=0.65)
         assert result is True
 
+    # NB (refonte 17/06) : signal() ne PUSH plus en direct (→ digest horaire).
+    # L'embed est toujours construit et passé à _route ; on l'inspecte là.
     def test_embed_color_green_for_buy(self, alerts):
-        with patch("requests.post") as mock_post:
-            mock_post.return_value.raise_for_status = MagicMock()
+        with patch.object(alert_module, "_route") as mock_route:
             alerts.signal(ticker="NVDA", side="buy", prob=0.75)
-            payload = mock_post.call_args[1]["json"]
-            embed   = payload["embeds"][0]
+            embed = mock_route.call_args[0][1]
             assert embed["color"] == 0x3FB950   # vert
 
     def test_embed_color_red_for_sell(self, alerts):
-        with patch("requests.post") as mock_post:
-            mock_post.return_value.raise_for_status = MagicMock()
+        with patch.object(alert_module, "_route") as mock_route:
             alerts.signal(ticker="NVDA", side="sell", prob=0.70)
-            payload = mock_post.call_args[1]["json"]
-            embed   = payload["embeds"][0]
+            embed = mock_route.call_args[0][1]
             assert embed["color"] == 0xF85149   # rouge
 
     def test_ticker_in_title(self, alerts):
-        with patch("requests.post") as mock_post:
-            mock_post.return_value.raise_for_status = MagicMock()
+        with patch.object(alert_module, "_route") as mock_route:
             alerts.signal(ticker="TSLA", side="buy", prob=0.80)
-            payload = mock_post.call_args[1]["json"]
-            assert "TSLA" in payload["embeds"][0]["title"]
+            embed = mock_route.call_args[0][1]
+            assert "TSLA" in embed["title"]
 
     def test_probability_in_fields(self, alerts):
-        with patch("requests.post") as mock_post:
-            mock_post.return_value.raise_for_status = MagicMock()
+        with patch.object(alert_module, "_route") as mock_route:
             alerts.signal(ticker="NVDA", side="buy", prob=0.82)
-            payload = mock_post.call_args[1]["json"]
-            fields  = payload["embeds"][0].get("fields", [])
+            fields = mock_route.call_args[0][1].get("fields", [])
             prob_field = next((f for f in fields if "Prob" in f["name"]), None)
             assert prob_field is not None
             assert "82" in prob_field["value"]
 
     def test_features_in_fields(self, alerts):
-        with patch("requests.post") as mock_post:
-            mock_post.return_value.raise_for_status = MagicMock()
+        with patch.object(alert_module, "_route") as mock_route:
             alerts.signal(
                 ticker="NVDA", side="buy", prob=0.75,
                 features={"rsi": 32.1, "vix": 18.0, "macd": 0.45}
             )
-            payload = mock_post.call_args[1]["json"]
-            fields  = payload["embeds"][0].get("fields", [])
+            fields = mock_route.call_args[0][1].get("fields", [])
             feat_field = next((f for f in fields if "Feature" in f["name"]), None)
             assert feat_field is not None
 
@@ -137,7 +133,7 @@ class TestOrderExecuted:
         assert result is True
 
     def test_dry_run_tag_in_title(self, alerts):
-        with patch("requests.post") as mock_post:
+        with patch("http_client.post") as mock_post:
             mock_post.return_value.raise_for_status = MagicMock()
             alerts.order_executed({
                 "ticker": "NVDA", "side": "buy", "broker": "alpaca",
@@ -149,7 +145,7 @@ class TestOrderExecuted:
             assert "DRY" in title or "dry" in title.lower() or "🧪" in title
 
     def test_broker_in_fields(self, alerts):
-        with patch("requests.post") as mock_post:
+        with patch("http_client.post") as mock_post:
             mock_post.return_value.raise_for_status = MagicMock()
             alerts.order_executed({
                 "ticker": "MC.PA", "side": "buy", "broker": "ibkr",
@@ -166,21 +162,21 @@ class TestOrderExecuted:
 
 class TestStopHit:
     def test_stop_loss_color_red(self, alerts):
-        with patch("requests.post") as mock_post:
+        with patch("http_client.post") as mock_post:
             mock_post.return_value.raise_for_status = MagicMock()
             alerts.stop_hit("NVDA", "stop_loss", 170.0, 156.0, -0.082)
             payload = mock_post.call_args[1]["json"]
             assert payload["embeds"][0]["color"] == 0xF85149
 
     def test_take_profit_color_green(self, alerts):
-        with patch("requests.post") as mock_post:
+        with patch("http_client.post") as mock_post:
             mock_post.return_value.raise_for_status = MagicMock()
             alerts.stop_hit("NVDA", "take_profit", 170.0, 200.0, 0.176)
             payload = mock_post.call_args[1]["json"]
             assert payload["embeds"][0]["color"] == 0x3FB950
 
     def test_pnl_in_fields(self, alerts):
-        with patch("requests.post") as mock_post:
+        with patch("http_client.post") as mock_post:
             mock_post.return_value.raise_for_status = MagicMock()
             alerts.stop_hit("AAPL", "stop_loss", 180.0, 165.0, -0.083)
             payload = mock_post.call_args[1]["json"]
@@ -206,16 +202,16 @@ class TestAllocationDrift:
         assert result is True
 
     def test_warning_color(self, alerts):
-        with patch("requests.post") as mock_post:
-            mock_post.return_value.raise_for_status = MagicMock()
+        # allocation_drift → digest (plus de push) : on inspecte l'embed via _route
+        with patch.object(alert_module, "_route") as mock_route:
             drift_alerts = [{
                 "pocket": "active_stocks", "current": 0.35,
                 "target": 0.25, "drift": 0.10, "severity": "ATTENTION",
                 "message": "Test",
             }]
             alerts.allocation_drift(drift_alerts)
-            payload = mock_post.call_args[1]["json"]
-            assert payload["embeds"][0]["color"] == 0xD29922   # orange
+            embed = mock_route.call_args[0][1]
+            assert embed["color"] == 0xD29922   # orange
 
 
 # ── Tests daily_report ────────────────────────────────────────────────────────
@@ -232,7 +228,7 @@ class TestDailyReport:
         assert result is True
 
     def test_positive_day_green_color(self, alerts):
-        with patch("requests.post") as mock_post:
+        with patch("http_client.post") as mock_post:
             mock_post.return_value.raise_for_status = MagicMock()
             alerts.daily_report(
                 metrics={"portfolio_value": 10000, "daily_return": 0.01,
@@ -243,7 +239,7 @@ class TestDailyReport:
             assert payload["embeds"][0]["color"] == 0x3FB950
 
     def test_negative_day_red_color(self, alerts):
-        with patch("requests.post") as mock_post:
+        with patch("http_client.post") as mock_post:
             mock_post.return_value.raise_for_status = MagicMock()
             alerts.daily_report(
                 metrics={"portfolio_value": 9800, "daily_return": -0.02,
@@ -254,7 +250,7 @@ class TestDailyReport:
             assert payload["embeds"][0]["color"] == 0xF85149
 
     def test_allocation_in_report(self, alerts):
-        with patch("requests.post") as mock_post:
+        with patch("http_client.post") as mock_post:
             mock_post.return_value.raise_for_status = MagicMock()
             alerts.daily_report(
                 metrics={"portfolio_value": 10000, "daily_return": 0.005,

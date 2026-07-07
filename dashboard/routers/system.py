@@ -1,5 +1,12 @@
-"""Routes système : monitoring process, logs, config utilisateur, clés API, watchlist."""
+"""Routes système : monitoring process, logs, config utilisateur, clés API, watchlist.
 
+⚠️ Les handlers ne font AUCUNE I/O bloquante directement dans la boucle :
+psutil, lecture de logs (ml_bot.log fait plusieurs Mo) et yfinance passent par
+`_cached_swr` ou `asyncio.to_thread`. Lire 4 Mo de log dans la boucle à chaque
+refresh de la page Monitoring la gelait. (Audit du 16/06.)
+"""
+
+import asyncio
 import json
 import os
 from datetime import datetime
@@ -13,6 +20,40 @@ from services import (LOGS_DIR, ROOT, _build_process_status, _cached_swr,
                       load_config, save_config)
 
 router = APIRouter(tags=["system"])
+
+_LOG_FILES = {
+    "market_agent.log": "market_agent.log", "ml_bot.log": "ml_bot.log",
+    "discord_bot.log": "discord_bot.log", "discord.log": "discord.log",
+    "main.log": "main.log", "start.log": "start.log", "dashboard.log": "dashboard.log",
+    # alias courts (compat ancienne API /api/logs/tail)
+    "ml_bot": "ml_bot.log", "main": "main.log", "discord": "discord.log",
+    "start": "start.log", "dashboard": "dashboard.log",
+}
+
+
+def _tail_file(fname: str, lines: int) -> dict:
+    """Lit SEULEMENT la fin du fichier (seek depuis la fin) — ne charge jamais
+    plusieurs Mo en mémoire. Producteur synchrone (exécuté hors boucle)."""
+    safe = _LOG_FILES.get(fname, "main.log")
+    log_path = LOGS_DIR / safe
+    if not log_path.exists():
+        log_path = Path(ROOT) / safe
+    if not log_path.exists():
+        return {"lines": [], "file": safe}
+    try:
+        # ~400 octets/ligne en moyenne → on lit large puis on coupe
+        block = max(8192, lines * 600)
+        size = log_path.stat().st_size
+        with open(log_path, "rb") as f:
+            if size > block:
+                f.seek(-block, os.SEEK_END)
+                f.readline()   # jeter la 1re ligne partielle
+            data = f.read()
+        text = data.decode("utf-8", errors="replace")
+        tail = text.strip().split("\n")[-lines:]
+        return {"lines": tail, "file": safe}
+    except Exception as e:
+        return {"lines": [f"[erreur lecture log: {e}]"], "file": safe}
 
 
 @router.get("/api/monitoring")
@@ -38,70 +79,35 @@ async def get_monitoring_processes():
 
 @router.get("/api/processes/status")
 async def get_processes_status():
-    statuses = {}
-    processes = {
-        "agent":   "main.py",
-        "discord": "discord_bot.py",
-        "ml_bot":  "ml_bot.py",
-        "dashboard": "app.py",
-    }
-    try:
-        import psutil
-        running_cmds = []
-        for proc in psutil.process_iter(['name', 'cmdline']):
-            try:
-                cmd = " ".join(proc.info.get('cmdline') or [])
-                running_cmds.append(cmd)
-            except Exception:
-                pass
-        for name, script in processes.items():
-            statuses[name] = any(script in cmd for cmd in running_cmds)
-    except ImportError:
-        for name in processes:
-            statuses[name] = name == "dashboard"
-    return statuses
+    """Statut process (psutil hors boucle, cache 10 s partagé avec /monitoring/processes)."""
+    procs = await _cached_swr("process_status", 10.0, _build_process_status)
+    # _build_process_status renvoie {"processes":[{name,running,pid}]} → adapter au
+    # format historique {agent:bool, discord:bool, ml_bot:bool, dashboard:bool}
+    name_map = {"Agent surveillance": "agent",
+                "Bot ML": "ml_bot", "Dashboard web": "dashboard"}
+    out = {v: False for v in name_map.values()}
+    for p in (procs.get("processes", []) if isinstance(procs, dict) else []):
+        key = name_map.get(p.get("name"))
+        if key:
+            out[key] = bool(p.get("running"))
+    return out
 
 
 @router.get("/api/logs")
 async def get_logs(file: str = "market_agent.log", lines: int = 100):
-    """Retourne les N dernières lignes d'un fichier log."""
-    safe = {
-        "market_agent.log": "market_agent.log",
-        "ml_bot.log":       "ml_bot.log",
-        "discord_bot.log":  "discord_bot.log",
-        "main.log":         "main.log",
-        "start.log":        "start.log",
-        "dashboard.log":    "dashboard.log",
-    }
-    fname    = safe.get(file, "main.log")
-    log_path = LOGS_DIR / fname
-    if not log_path.exists():
-        # Chercher aussi dans le répertoire racine
-        log_path = Path(ROOT) / fname
-    if not log_path.exists():
-        return {"lines": [], "file": fname}
+    """N dernières lignes d'un log — lecture de la FIN du fichier, hors boucle."""
     try:
-        content = log_path.read_text(encoding="utf-8", errors="replace")
-        tail    = content.strip().split("\n")[-lines:]
-        return {"lines": tail, "file": fname}
+        return await asyncio.to_thread(_tail_file, file, lines)
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse({"error": str(e), "lines": []}, status_code=500)
 
 
 @router.get("/api/logs/tail")
 async def get_log_tail(file: str = "ml_bot", lines: int = 60):
-    safe = {"ml_bot": "ml_bot.log", "main": "main.log", "discord": "discord.log",
-            "start": "start.log", "dashboard": "dashboard.log"}
-    fname = safe.get(file, "ml_bot.log")
-    log_path = LOGS_DIR / fname
-    if not log_path.exists():
-        return {"lines": [], "file": fname}
     try:
-        content = log_path.read_text(encoding="utf-8", errors="replace")
-        tail = content.strip().split("\n")[-lines:]
-        return {"lines": tail, "file": fname}
+        return await asyncio.to_thread(_tail_file, file, lines)
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse({"error": str(e), "lines": []}, status_code=500)
 
 
 # ── Config utilisateur ───────────────────────────────────────
@@ -150,11 +156,13 @@ async def add_ticker(request: Request):
     if not ticker:
         return JSONResponse({"error": "Ticker manquant"}, status_code=400)
 
-    # Vérifier que le ticker existe
-    try:
-        info = yf.Ticker(ticker).fast_info
-        _ = info.last_price
-    except Exception:
+    # Vérifier que le ticker existe (yfinance bloquant → hors boucle)
+    def _check_ticker() -> bool:
+        try:
+            return float(yf.Ticker(ticker).fast_info.last_price) > 0
+        except Exception:
+            return False
+    if not await asyncio.to_thread(_check_ticker):
         return JSONResponse({"error": f"Ticker {ticker} introuvable"}, status_code=404)
 
     cfg = load_config()

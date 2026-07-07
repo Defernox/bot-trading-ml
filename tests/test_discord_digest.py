@@ -1,8 +1,9 @@
-"""Tests notifications Discord — modèle « calme » (refonte 12/06/2026).
+"""Tests notifications Discord — schéma à 3 niveaux (refonte 17/06/2026).
 
-Push immédiat : uniquement les types de notify.push_types (ML, IBKR, WHALE,
-MARCHE, CLUSTER, VIX, MOMENTUM, RESUME). PRIX/VOLUME/TECHNIQUE/INSIDER →
-persistés (dashboard + résumé journalier), jamais poussés.
+Push immédiat : uniquement les types de notify.push_types
+([ORDRE, STOP, SYSTEME, RESUME, DIGEST]). Tout le reste (PRIX/VOLUME/TECHNIQUE/
+INSIDER/VIX/CLUSTER/ML…) est persisté (dashboard + digest horaire + résumé de
+clôture), jamais poussé en temps réel.
 """
 
 import discord_alert as da
@@ -49,8 +50,10 @@ def test_price_volume_technical_never_push(monkeypatch):
     assert {b["type"] for b in logged} == {"PRIX", "TECHNIQUE"}
 
 
-def test_vix_and_cluster_still_push(monkeypatch):
-    """VIX et CLUSTER (rares, actionnables) poussent toujours, avec header."""
+def test_vix_and_cluster_no_longer_push(monkeypatch):
+    """Refonte 17/06 : VIX et CLUSTER ne poussent plus en temps réel (seuls
+    ORDRE/STOP/SYSTEME le font). Ils sont persistés pour le digest horaire /
+    résumé de clôture — send_alerts ne pousse donc plus rien ici."""
     posted, logged = [], []
     monkeypatch.setattr(da, "_post", lambda e: posted.append(e) or True)
     monkeypatch.setattr(da, "_log_alerts_batch", lambda b: logged.extend(b))
@@ -62,22 +65,22 @@ def test_vix_and_cluster_still_push(monkeypatch):
         vix_data={"regime": "PANIQUE", "vix": 31.0},
         vix_alerts=[_vix()], cluster_alerts=[_cluster("TSM")],
     )
-    assert ok and len(posted) == 1
-    embeds = posted[0]
-    assert len(embeds) == 3                # header + VIX + CLUSTER (pas le PRIX)
-    assert "résumé de clôture" in embeds[0]["description"]
+    assert ok
+    assert not posted                      # zéro push temps réel
+    assert {b["type"] for b in logged} == {"VIX", "PRIX", "CLUSTER"}
 
 
 def test_send_custom_alert_gating(monkeypatch):
-    """send_custom_alert : ML pousse, PRIX non (mais persiste les deux)."""
+    """send_custom_alert : un type temps réel (ORDRE) pousse, un type calme
+    (PRIX) non — mais les deux sont persistés (dashboard + digest)."""
     posted, logged = [], []
     monkeypatch.setattr(da, "_post", lambda e: posted.append(e) or True)
     monkeypatch.setattr(da, "_log_alerts_batch", lambda b: logged.extend(b))
 
-    assert da.send_custom_alert(alert_type="ML", title="Ordre exécuté NVDA")
-    assert len(posted) == 1
+    assert da.send_custom_alert(alert_type="ORDRE", title="Ordre exécuté NVDA")
+    assert len(posted) == 1                # ORDRE ∈ push_types → push immédiat
     assert da.send_custom_alert(alert_type="PRIX", title="Hausse XYZ")
-    assert len(posted) == 1                # pas de push supplémentaire
+    assert len(posted) == 1                # PRIX ne pousse pas (calme)
     assert len(logged) == 2                # les deux sont en base
 
 

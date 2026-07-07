@@ -1,5 +1,10 @@
-"""Routes ML (signaux du bot) et chat IA (Ollama, streaming)."""
+"""Routes ML (signaux du bot) et chat IA (Ollama, streaming).
 
+Lecture du journal de signaux et fetch yfinance hors boucle (`_cached_swr` /
+`to_thread`) — le fichier de signaux grossit et bloquait la boucle. (Audit 16/06.)
+"""
+
+import asyncio
 import json
 
 import requests
@@ -7,46 +12,48 @@ import yfinance as yf
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from services import ML_SIGNAL_LOG, OLLAMA_MODEL, OLLAMA_URL, _classify_market
+from services import (ML_SIGNAL_LOG, OLLAMA_MODEL, OLLAMA_URL, _cached_swr,
+                      _classify_market)
 
 router = APIRouter(tags=["ml"])
+
+_EMPTY_SIGNALS = {"signals": [], "groups": {"us": [], "forex": [], "eu": []},
+                  "counts": {"us": 0, "forex": 0, "eu": 0}, "total": 0,
+                  "avg_prob": 0, "notional": 0}
+
+
+def _build_ml_signals(limit: int, dedupe: bool) -> dict:
+    """Producteur SYNCHRONE (hors boucle) : lit ml_signals.json + classe."""
+    if not ML_SIGNAL_LOG.exists():
+        return dict(_EMPTY_SIGNALS)
+    data = json.loads(ML_SIGNAL_LOG.read_text(encoding="utf-8"))  # plus récent en tête
+    if dedupe:
+        seen: dict = {}
+        for s in data:
+            t = s.get("ticker", "")
+            if t and t not in seen:
+                seen[t] = s
+        data = list(seen.values())
+    data = data[:limit]
+    for s in data:
+        s["market"] = _classify_market(s.get("ticker", ""))
+        s["broker"] = "IBKR" if s["market"] in ("forex", "eu") else "Alpaca"
+    groups = {"us": [], "forex": [], "eu": []}
+    for s in data:
+        groups[s["market"]].append(s)
+    probs    = [s.get("prob", 0) for s in data if s.get("prob")]
+    avg_prob = round(sum(probs) / len(probs), 4) if probs else 0
+    notional = round(sum(s.get("notional", 0) or 0 for s in data), 2)
+    return {"signals": data, "groups": groups,
+            "counts": {k: len(v) for k, v in groups.items()},
+            "total": len(data), "avg_prob": avg_prob, "notional": notional}
 
 
 @router.get("/api/ml/signals")
 async def get_ml_signals(limit: int = 100, dedupe: bool = True):
-    if not ML_SIGNAL_LOG.exists():
-        return {"signals": [], "groups": {"us": [], "forex": [], "eu": []},
-                "counts": {"us": 0, "forex": 0, "eu": 0}, "total": 0, "avg_prob": 0, "notional": 0}
     try:
-        data = json.loads(ML_SIGNAL_LOG.read_text(encoding="utf-8"))  # plus récent en tête
-        if dedupe:
-            seen: dict = {}
-            for s in data:
-                t = s.get("ticker", "")
-                if t and t not in seen:
-                    seen[t] = s
-            data = list(seen.values())
-        data = data[:limit]
-        for s in data:
-            s["market"] = _classify_market(s.get("ticker", ""))
-            s["broker"] = "IBKR" if s["market"] in ("forex", "eu") else "Alpaca"
-
-        groups = {"us": [], "forex": [], "eu": []}
-        for s in data:
-            groups[s["market"]].append(s)
-
-        probs    = [s.get("prob", 0) for s in data if s.get("prob")]
-        avg_prob = round(sum(probs) / len(probs), 4) if probs else 0
-        notional = round(sum(s.get("notional", 0) or 0 for s in data), 2)
-
-        return {
-            "signals":  data,
-            "groups":   groups,
-            "counts":   {k: len(v) for k, v in groups.items()},
-            "total":    len(data),
-            "avg_prob": avg_prob,
-            "notional": notional,
-        }
+        return await _cached_swr(f"ml_signals_{limit}_{dedupe}", 8.0,
+                                 lambda: _build_ml_signals(limit, dedupe))
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
 
@@ -59,18 +66,18 @@ async def chat(request: Request):
 
     context = ""
     if ticker:
-        try:
-            hist    = yf.Ticker(ticker).history(period="1mo", interval="1d")
-            current = round(float(hist["Close"].iloc[-1]), 2)
-            change  = round(float(hist["Close"].iloc[-1] - hist["Close"].iloc[-2]), 2)
-            pct     = round((change / hist["Close"].iloc[-2]) * 100, 2)
-            context = (
-                f"\nContexte {ticker} : Prix actuel ${current}, "
-                f"variation journalière {pct:+.2f}% ({change:+.2f}$), "
-                f"données sur 1 mois disponibles."
-            )
-        except Exception:
-            pass
+        def _ctx() -> str:
+            try:
+                hist    = yf.Ticker(ticker).history(period="1mo", interval="1d")
+                current = round(float(hist["Close"].iloc[-1]), 2)
+                change  = round(float(hist["Close"].iloc[-1] - hist["Close"].iloc[-2]), 2)
+                pct     = round((change / hist["Close"].iloc[-2]) * 100, 2)
+                return (f"\nContexte {ticker} : Prix actuel ${current}, "
+                        f"variation journalière {pct:+.2f}% ({change:+.2f}$), "
+                        f"données sur 1 mois disponibles.")
+            except Exception:
+                return ""
+        context = await asyncio.to_thread(_ctx)   # yfinance bloquant → hors boucle
 
     def stream_response():
         payload = {

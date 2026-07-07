@@ -147,7 +147,8 @@ def _yf_snapshot(t: str) -> dict:
 
 def _build_price(ticker: str, period: str, interval: str) -> dict:
     """Chandelles OHLCV pour les graphes (yfinance)."""
-    hist = yf.Ticker(ticker).history(period=period, interval=interval)
+    tk   = yf.Ticker(ticker)               # un seul objet réutilisé (history + fast_info)
+    hist = tk.history(period=period, interval=interval)
     if hist.empty:
         return {"error": "Données indisponibles"}
 
@@ -162,7 +163,7 @@ def _build_price(ticker: str, period: str, interval: str) -> dict:
             "v":  int(row["Volume"]),
         })
 
-    info    = yf.Ticker(ticker).fast_info
+    info    = tk.fast_info
     current = round(float(info.last_price), 2) if hasattr(info, "last_price") else candles[-1]["c"]
     prev    = candles[-2]["c"] if len(candles) >= 2 else current
     change  = round(current - prev, 2)
@@ -285,7 +286,6 @@ def _build_process_status() -> dict:
     """UNE seule itération psutil (5 itérations ≈ 5 s avant)."""
     script_map = {
         "Agent surveillance": "main.py",
-        "Bot Discord":        "discord_bot.py",
         "Dashboard web":      "app.py",
         "Bot ML":             "ml_bot.py",
     }

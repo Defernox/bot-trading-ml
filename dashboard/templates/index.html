@@ -141,6 +141,14 @@
     </div>
   </div>
 
+  <div class="card-t mb-10">
+    <div class="card-header-t">
+      <span class="card-label cyan">Allocateur — cœur passif réactif</span>
+      <span id="alloc-regime" class="txt-mono txt-xs">—</span>
+    </div>
+    <div id="allocator-content"><div class="empty-state">Chargement…</div></div>
+  </div>
+
   <div class="grid-3-2">
     <div class="card-t">
       <div class="card-header-t">
@@ -276,7 +284,7 @@
 
   <div class="card-t">
     <div class="ml-sig-row ml-sig-head">
-      <span>TICKER</span><span>BROKER</span><span>SENS</span><span>PROBABILITÉ</span><span>KELLY</span><span>NOTIONNEL</span><span>STATUT</span>
+      <span>TICKER</span><span>BROKER</span><span>SENS</span><span>PROBABILITÉ</span><span>KELLY</span><span>NOTIONNEL</span><span>STATUT</span><span>HEURE</span>
     </div>
     <div id="ml-signals-list"><div class="empty-state">Chargement des signaux ML…</div></div>
   </div>
@@ -328,6 +336,13 @@
     </div>
     <div id="ibkr-positions"><div class="empty-state">Chargement…</div></div>
   </div>
+  <div class="card-t mb-10">
+    <div class="card-header-t">
+      <span class="card-label">Ordres Alpaca (20 derniers)</span>
+      <span class="brk-badge brk-alpaca">ALPACA</span>
+    </div>
+    <div id="alpaca-orders" style="max-height:260px;overflow-y:auto"><div class="empty-state">Chargement…</div></div>
+  </div>
   <div class="card-t">
     <div class="card-header-t"><span class="card-label">Historique des trades</span></div>
     <div id="trade-log-table" style="max-height:280px;overflow-y:auto"><div class="empty-state">Chargement…</div></div>
@@ -377,7 +392,6 @@
       <select class="select-t" id="log-file-select" onchange="loadLogs()" style="font-size:10px;padding:2px 6px">
         <option value="market_agent.log">market_agent.log</option>
         <option value="ml_bot.log">ml_bot.log</option>
-        <option value="discord_bot.log">discord_bot.log</option>
       </select>
     </div>
     <div class="terminal" id="log-terminal" style="height:220px"><span class="txt-muted">Chargement…</span></div>
@@ -522,6 +536,7 @@
             <option value="matieres_premieres">Matières premières</option>
             <option value="energie_ia">Énergie IA</option>
             <option value="indices_etf">Indices / ETF</option>
+            <option value="allocation_etf">Allocation (oblig. / or / mat. 1res)</option>
             <option value="custom">Personnalisé</option>
           </select>
         </div>

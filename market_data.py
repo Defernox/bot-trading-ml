@@ -24,7 +24,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-import requests
+import http_client
 
 from api_keys import get, is_configured
 
@@ -35,6 +35,7 @@ TIMEOUT = 12
 # ── Cache TTL simple (thread-safe) ───────────────────────────────────────────
 _cache: dict[str, tuple[float, object]] = {}
 _cache_lock = threading.Lock()
+_CACHE_MAX = 256          # borne le cache (les recherches news libres créent des clés uniques)
 
 
 def _cached(key: str, ttl: float):
@@ -48,6 +49,12 @@ def _cached(key: str, ttl: float):
 def _store(key: str, value) -> None:
     with _cache_lock:
         _cache[key] = (time.monotonic(), value)
+        if len(_cache) > _CACHE_MAX:
+            # purge les entrées les plus anciennes (clés de recherche news qui
+            # s'accumuleraient sinon sans jamais être réécrites)
+            oldest = sorted(_cache.items(), key=lambda kv: kv[1][0])
+            for k, _ in oldest[: len(_cache) - _CACHE_MAX]:
+                _cache.pop(k, None)
 
 
 # ── Sentiment (même lexique que le dashboard historique) ─────────────────────
@@ -77,7 +84,7 @@ def sentiment_score(text: str) -> float:
 
 def _newsapi_get(endpoint: str, params: dict) -> list[dict]:
     """Appel NewsAPI brut → liste d'articles normalisés. Lève en cas d'erreur."""
-    r = requests.get(
+    r = http_client.get(
         f"https://newsapi.org/v2/{endpoint}",
         params=params,
         headers={"X-Api-Key": get("NEWSAPI_KEY")},
@@ -222,7 +229,7 @@ _FRED_SERIES = {
 
 def _fred_series(series_id: str, limit: int = 16) -> list[tuple[str, float]]:
     """Dernières observations valides (date, valeur) d'une série FRED."""
-    r = requests.get(
+    r = http_client.get(
         "https://api.stlouisfed.org/fred/series/observations",
         params={
             "series_id": series_id, "api_key": get("FRED_API_KEY"),
@@ -309,7 +316,7 @@ def get_macro_snapshot() -> dict:
 
 def _fmp_get(endpoint: str, symbol: str) -> dict:
     """GET /stable/{endpoint}?symbol=… → premier élément de la liste (ou {})."""
-    r = requests.get(
+    r = http_client.get(
         f"https://financialmodelingprep.com/stable/{endpoint}",
         params={"symbol": symbol, "apikey": get("FMP_API_KEY")},
         timeout=TIMEOUT,

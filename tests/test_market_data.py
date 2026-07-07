@@ -19,6 +19,17 @@ def _clear_cache():
     market_data._cache.clear()
 
 
+def test_cache_bounded(monkeypatch):
+    """_store purge les entrées les plus anciennes au-delà de _CACHE_MAX
+    (les recherches news libres créeraient sinon des clés à l'infini)."""
+    monkeypatch.setattr(market_data, "_CACHE_MAX", 5)
+    for i in range(20):
+        market_data._store(f"news_market_q{i}_30", {"i": i})
+    assert len(market_data._cache) <= 5
+    assert market_data._cached("news_market_q19_30", 600) == {"i": 19}   # récent gardé
+    assert market_data._cached("news_market_q0_30", 600) is None         # ancien évincé
+
+
 # ── sentiment_score ──────────────────────────────────────────────────────────
 
 class TestSentiment:
@@ -155,7 +166,7 @@ _NEWSAPI_ARTICLES = [
 class TestNews:
     def test_market_news_newsapi(self):
         with patch.object(market_data, "is_configured", return_value=True), \
-             patch.object(market_data.requests, "get") as mock_get:
+             patch.object(market_data.http_client, "get") as mock_get:
             mock_get.return_value.json.return_value = {
                 "status": "ok", "articles": _NEWSAPI_ARTICLES}
             mock_get.return_value.raise_for_status = lambda: None

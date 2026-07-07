@@ -1,5 +1,13 @@
-"""Routes trading (Alpaca/IBKR) et portefeuille."""
+"""Routes trading (Alpaca/IBKR) et portefeuille.
 
+⚠️ Toutes les routes de LECTURE passent par `_cached_swr` (producteur SYNCHRONE
+exécuté hors boucle d'événements). Avant, les appels REST Alpaca (`requests`,
+timeout 10 s) tournaient DIRECTEMENT dans les handlers async → ils gelaient la
+boucle uvicorn mono-thread, et la page Ordres (qui poll orders+account toutes les
+8 s) gelait tout le dashboard → "crash". (Incident du 16/06, corrigé en profondeur.)
+"""
+
+import asyncio
 import json
 
 import numpy as np
@@ -8,10 +16,138 @@ from fastapi.responses import JSONResponse
 
 import alpaca_stream
 import yfinance as yf
-from services import (SNAPSHOT_FILE, _build_portfolio_summary, _cached_swr,
-                      _get_cached, _set_cached)
+from services import SNAPSHOT_FILE, _build_portfolio_summary, _cached_swr
 
 router = APIRouter(tags=["trading"])
+
+
+# ── Producteurs SYNCHRONES (exécutés hors boucle via _cached_swr) ────────────
+
+def _fetch_trading_account() -> dict:
+    from trading_engine import ALPACA_MODE, get_account, get_positions
+    account   = get_account()
+    positions = get_positions()
+    return {
+        "mode":         ALPACA_MODE,
+        "cash":         float(account.get("cash", 0)),
+        "equity":       float(account.get("equity", 0)),
+        "buying_power": float(account.get("buying_power", 0)),
+        "pnl":          float(account.get("unrealized_pl", 0)),
+        "positions":    positions,
+    }
+
+
+def _fetch_trading_orders() -> dict:
+    from trading_engine import get_orders
+    return {"orders": get_orders(limit=20)}
+
+
+def _build_portfolio_metrics() -> dict:
+    """Métriques de risque (Sharpe, DD, win rate…) depuis les snapshots."""
+    if not SNAPSHOT_FILE.exists():
+        return {"allocation": {}, "risk": {}, "snapshots": []}
+    snaps = json.loads(SNAPSHOT_FILE.read_text(encoding="utf-8"))
+    if not snaps:
+        return {"allocation": {}, "risk": {}, "snapshots": []}
+
+    latest = snaps[-1]
+    values  = [s["portfolio_value"] for s in snaps]
+    returns = [(values[i] - values[i-1]) / values[i-1] for i in range(1, len(values))]
+
+    sharpe = 0.0
+    if len(returns) >= 5:
+        arr = np.array(returns[-30:])
+        if arr.std() > 0:
+            sharpe = float(((arr.mean() - 0.04/252) / arr.std()) * np.sqrt(252))
+
+    peak  = max(values)
+    dd    = (latest["portfolio_value"] - peak) / peak if peak > 0 else 0
+    wins     = sum(1 for r in returns if r > 0)
+    win_rate = round(wins / len(returns) * 100, 1) if returns else 0.0
+    vol = 0.0
+    if len(returns) >= 5:
+        vol = round(float(np.std(returns[-30:]) * np.sqrt(252) * 100), 2)
+
+    pockets = latest.get("pockets", {})
+    portfolio_value = latest["portfolio_value"] or 1
+
+    def _pocket_value(v):
+        if isinstance(v, dict):
+            return float(v.get("market_value", v.get("value", 0)) or 0)
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return 0.0
+
+    allocation = {
+        k: round(_pocket_value(v) / portfolio_value * 100, 1)
+        for k, v in pockets.items()
+    } if pockets else {
+        "passive_etf": 50.0, "active_stocks": 25.0,
+        "forex_options": 15.0, "cash_reserve": 10.0,
+    }
+    return {
+        "allocation": allocation,
+        "risk": {
+            "sharpe":       round(sharpe, 3),
+            "max_drawdown": round(dd * 100, 2),
+            "win_rate":     win_rate,
+            "avg_trade":    round(float(np.mean(returns[-30:])) * 100, 2) if returns else 0.0,
+            "volatility":   vol,
+            "beta":         None,
+        },
+        "snapshots": [
+            {"ts": s["timestamp"][:10], "value": s["portfolio_value"],
+             "daily_return": s.get("daily_return", 0)}
+            for s in snaps[-90:]
+        ],
+    }
+
+
+def _build_allocation() -> dict:
+    """État de l'allocateur passif réactif : régime VIX, exposition, cible vs réel."""
+    import allocator
+    from trading_engine import ALPACA_API_KEY, get_account, get_positions
+
+    state = allocator._load_state()
+    vix = allocator.current_vix()
+    regime = allocator.regime_from_vix(vix, state.get("last_regime"))
+    expo = allocator.REGIME_EXPOSURE.get(regime, 1.0)
+    weights = allocator.TARGET_WEIGHTS
+
+    equity, current = 0.0, {}
+    if ALPACA_API_KEY:
+        try:
+            equity = float(get_account().get("equity", 0) or 0)
+            current = {p.get("symbol"): float(p.get("market_value", 0) or 0)
+                       for p in get_positions()}
+        except Exception:
+            pass
+
+    target = allocator.target_dollars(equity, regime)
+    assets = []
+    for t, w in weights.items():
+        cur, tgt = current.get(t, 0.0), target.get(t, 0.0)
+        assets.append({
+            "ticker": t, "weight": round(w * 100, 1),
+            "current": round(cur, 2), "target": round(tgt, 2),
+            "current_pct": round(cur / equity * 100, 1) if equity else 0.0,
+            "target_pct":  round(tgt / equity * 100, 1) if equity else 0.0,
+        })
+    off = [{"ticker": t, "value": round(v, 2)} for t, v in current.items()
+           if t not in weights and v > 1.0]
+    return {"regime": regime, "vix": vix, "exposure_pct": round(expo * 100),
+            "equity": round(equity, 2), "assets": assets, "off_target": off,
+            "last_rebalance": state.get("last_rebalance")}
+
+
+@router.get("/api/allocation")
+async def get_allocation():
+    """État de l'allocateur (régime, exposition, cible vs réel) — réponse instantanée."""
+    try:
+        return await _cached_swr("allocation", 30.0, _build_allocation)
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
 
 
 @router.get("/api/portfolio/summary")
@@ -25,78 +161,9 @@ async def get_portfolio_summary():
 
 @router.get("/api/portfolio/metrics")
 async def get_portfolio_metrics():
-    hit, cached = _get_cached("portfolio_metrics", ttl=30.0)
-    if hit:
-        return cached
-    if not SNAPSHOT_FILE.exists():
-        return {"allocation": {}, "risk": {}, "snapshots": []}
+    """Métriques de risque — réponse instantanée (lecture fichier hors boucle)."""
     try:
-        snaps = json.loads(SNAPSHOT_FILE.read_text(encoding="utf-8"))
-        if not snaps:
-            return {"allocation": {}, "risk": {}, "snapshots": []}
-
-        latest = snaps[-1]
-        values  = [s["portfolio_value"] for s in snaps]
-        returns = [(values[i] - values[i-1]) / values[i-1] for i in range(1, len(values))]
-
-        # Sharpe 30j
-        sharpe = 0.0
-        if len(returns) >= 5:
-            arr = np.array(returns[-30:])
-            if arr.std() > 0:
-                sharpe = float(((arr.mean() - 0.04/252) / arr.std()) * np.sqrt(252))
-
-        # Drawdown max
-        peak  = max(values)
-        dd    = (latest["portfolio_value"] - peak) / peak if peak > 0 else 0
-
-        # Win rate
-        wins     = sum(1 for r in returns if r > 0)
-        win_rate = round(wins / len(returns) * 100, 1) if returns else 0.0
-
-        # Volatilité annualisée
-        vol = 0.0
-        if len(returns) >= 5:
-            vol = round(float(np.std(returns[-30:]) * np.sqrt(252) * 100), 2)
-
-        # Allocation des poches (dict {market_value} ou nombre brut toléré)
-        pockets = latest.get("pockets", {})
-        portfolio_value = latest["portfolio_value"] or 1
-
-        def _pocket_value(v):
-            if isinstance(v, dict):
-                return float(v.get("market_value", v.get("value", 0)) or 0)
-            try:
-                return float(v)
-            except (TypeError, ValueError):
-                return 0.0
-
-        allocation = {
-            k: round(_pocket_value(v) / portfolio_value * 100, 1)
-            for k, v in pockets.items()
-        } if pockets else {
-            "passive_etf": 50.0, "active_stocks": 25.0,
-            "forex_options": 15.0, "cash_reserve": 10.0,
-        }
-
-        result = {
-            "allocation": allocation,
-            "risk": {
-                "sharpe":       round(sharpe, 3),
-                "max_drawdown": round(dd * 100, 2),
-                "win_rate":     win_rate,
-                "avg_trade":    round(float(np.mean(returns[-30:])) * 100, 2) if returns else 0.0,
-                "volatility":   vol,
-                "beta":         None,   # nécessiterait un benchmark daily
-            },
-            "snapshots": [
-                {"ts": s["timestamp"][:10], "value": s["portfolio_value"],
-                 "daily_return": s.get("daily_return", 0)}
-                for s in snaps[-90:]
-            ],
-        }
-        _set_cached("portfolio_metrics", result)
-        return result
+        return await _cached_swr("portfolio_metrics", 30.0, _build_portfolio_metrics)
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
 
@@ -104,34 +171,31 @@ async def get_portfolio_metrics():
 @router.get("/api/trade-log")
 async def get_trade_log_route():
     from trading_engine import get_trade_log
-    return {"trades": get_trade_log()}
+    try:
+        trades = await asyncio.to_thread(get_trade_log)
+        return {"trades": trades}
+    except Exception as e:
+        return JSONResponse({"error": str(e), "trades": []}, status_code=500)
 
 
 @router.get("/api/trading/account")
 async def get_trading_account():
-    from trading_engine import ALPACA_MODE, get_account, get_positions
+    """Compte Alpaca — réponse instantanée (REST hors boucle, cache 5 s)."""
     try:
-        account   = get_account()
-        positions = get_positions()
-        return {
-            "mode":         ALPACA_MODE,
-            "cash":         float(account.get("cash", 0)),
-            "equity":       float(account.get("equity", 0)),
-            "buying_power": float(account.get("buying_power", 0)),
-            "pnl":          float(account.get("unrealized_pl", 0)),
-            "positions":    positions,
-        }
+        return await _cached_swr("trading_account", 5.0, _fetch_trading_account)
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
 @router.get("/api/trading/orders")
 async def get_trading_orders():
-    from trading_engine import get_orders
+    """Ordres Alpaca — réponse instantanée (REST hors boucle, cache 5 s).
+    C'est cette route, appelée en boucle par la page Ordres, qui gelait le
+    dashboard quand elle bloquait la boucle. Désormais non bloquante."""
     try:
-        return {"orders": get_orders(limit=20)}
+        return await _cached_swr("trading_orders", 5.0, _fetch_trading_orders)
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse({"error": str(e), "orders": []}, status_code=500)
 
 
 @router.get("/api/trading/status")
@@ -192,16 +256,16 @@ async def place_order_endpoint(request: Request):
         if not ALPACA_API_KEY:
             return JSONResponse({"error": "Clés Alpaca non configurées"}, status_code=503)
 
-        # Récupérer le prix actuel
-        snap = alpaca_stream.get_price(ticker)
-        price = snap.price if snap else float(yf.Ticker(ticker).fast_info.last_price)
+        def _do_order() -> dict:
+            # Prix : cache stream d'abord, sinon yfinance (bloquant) — hors boucle
+            snap = alpaca_stream.get_price(ticker)
+            price = snap.price if snap else float(yf.Ticker(ticker).fast_info.last_price)
+            sl = round(price * 0.95, 2)   # -5%
+            tp = round(price * 1.10, 2)   # +10%
+            return place_order(ticker, side, price * qty, sl, tp, price=price)
 
-        # Calculer stop-loss et take-profit
-        sl = round(price * 0.95, 2)   # -5%
-        tp = round(price * 1.10, 2)   # +10%
-
-        notional = price * qty
-        order    = place_order(ticker, side, notional, sl, tp, price=price)
-        return {"order_id": order.get("id"), "status": order.get("status"), "qty": qty, "ticker": ticker}
+        order = await asyncio.to_thread(_do_order)
+        return {"order_id": order.get("id"), "status": order.get("status"),
+                "qty": qty, "ticker": ticker}
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)

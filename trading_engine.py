@@ -12,6 +12,7 @@ import os
 import json
 from datetime import datetime
 from dotenv import load_dotenv
+import http_client
 import requests
 import yfinance as yf
 
@@ -28,11 +29,13 @@ _TICKER_TO_SECTOR: dict[str, str] = {
     for ticker in tickers
 }
 
-BASE_URL = (
-    "https://paper-api.alpaca.markets"
-    if ALPACA_MODE == "paper"
-    else "https://api.alpaca.markets"
-)
+# Fail-safe : LIVE (argent réel) UNIQUEMENT si ALPACA_MODE == "live" explicite. Toute
+# autre valeur (typo, vide, "Paper"…) reste en PAPER — un bot ne passe jamais en réel
+# par accident. (Audit : avant, « ≠ paper → live » basculait sur la moindre erreur.)
+_ALPACA_LIVE = ALPACA_MODE.strip().lower() == "live"
+if ALPACA_MODE.strip().lower() not in ("paper", "live"):
+    print(f"[trading_engine] ⚠️ ALPACA_MODE='{ALPACA_MODE}' inconnu → repli sur PAPER")
+BASE_URL = "https://api.alpaca.markets" if _ALPACA_LIVE else "https://paper-api.alpaca.markets"
 
 # ── Paramètres de risque ─────────────────────────────────────
 RISK_PER_TRADE       = 0.02   # 2% du portefeuille par trade
@@ -47,6 +50,18 @@ MAX_SECTOR_POSITIONS = 3      # Max 3 positions par secteur
 TRADE_LOG_FILE = os.path.join(os.path.dirname(__file__), "trade_log.json")
 AUTO_TRADE_FILE = os.path.join(os.path.dirname(__file__), "auto_trade.json")
 
+# Le log ne contient que 100 entrées (~30 Ko). Au-delà de 5 Mo le fichier est
+# forcément corrompu/emballé (incident du 16/06 : 11 Go → MemoryError au json.load
+# → page Ordres figée). On le traite comme vide pour repartir proprement.
+_TRADE_LOG_MAX_BYTES = 5_000_000
+
+
+def _trade_log_too_big() -> bool:
+    try:
+        return os.path.getsize(TRADE_LOG_FILE) > _TRADE_LOG_MAX_BYTES
+    except OSError:
+        return False
+
 
 # ── Client Alpaca (via requests) ─────────────────────────────
 
@@ -60,7 +75,7 @@ def _alpaca_headers():
 
 def get_market_clock():
     """Retourne l'état du marché Alpaca : is_open, next_open, next_close."""
-    r = requests.get(f"{BASE_URL}/v2/clock", headers=_alpaca_headers(), timeout=10)
+    r = http_client.get(f"{BASE_URL}/v2/clock", headers=_alpaca_headers(), timeout=10)
     r.raise_for_status()
     return r.json()
 
@@ -76,21 +91,21 @@ def is_market_open() -> bool:
 
 def get_account():
     """Retourne les infos du compte Alpaca."""
-    r = requests.get(f"{BASE_URL}/v2/account", headers=_alpaca_headers(), timeout=10)
+    r = http_client.get(f"{BASE_URL}/v2/account", headers=_alpaca_headers(), timeout=10)
     r.raise_for_status()
     return r.json()
 
 
 def get_positions():
     """Retourne les positions ouvertes."""
-    r = requests.get(f"{BASE_URL}/v2/positions", headers=_alpaca_headers(), timeout=10)
+    r = http_client.get(f"{BASE_URL}/v2/positions", headers=_alpaca_headers(), timeout=10)
     r.raise_for_status()
     return r.json()
 
 
 def get_orders(status="all", limit=20):
     """Retourne l'historique des ordres."""
-    r = requests.get(
+    r = http_client.get(
         f"{BASE_URL}/v2/orders",
         headers=_alpaca_headers(),
         params={"status": status, "limit": limit},
@@ -136,7 +151,7 @@ def place_order(ticker: str, side: str, notional: float,
         "take_profit":   {"limit_price":  str(round(take_profit, 2))},
     }
 
-    r = requests.post(
+    r = http_client.post(
         f"{BASE_URL}/v2/orders",
         headers=_alpaca_headers(),
         json=payload,
@@ -163,7 +178,7 @@ def place_simple_order(ticker: str, side: str, notional: float) -> dict:
         "time_in_force": "day",
         "notional":      str(round(notional, 2)),
     }
-    r = requests.post(
+    r = http_client.post(
         f"{BASE_URL}/v2/orders",
         headers=_alpaca_headers(),
         json=payload,
@@ -251,8 +266,6 @@ def ask_ollama_trade(ticker: str, score: int, alerts: list[dict], price: float) 
     Retourne (decision, justification).
     La décision de l'IA est le dernier verrou avant l'ordre réel.
     """
-    import requests
-
     # Résumé des alertes pour ce ticker
     alert_lines = []
     for a in alerts:
@@ -304,7 +317,7 @@ def ask_ollama_trade(ticker: str, score: int, alerts: list[dict], price: float) 
     }
 
     try:
-        r    = requests.post(OLLAMA_URL, json=payload, timeout=60)
+        r    = http_client.post(OLLAMA_URL, json=payload, timeout=60)
         text = r.json()["message"]["content"].strip()
         first_line = text.split("\n")[0].strip().upper()
 
@@ -326,8 +339,11 @@ def ask_ollama_trade(ticker: str, score: int, alerts: list[dict], price: float) 
 def is_auto_trade_enabled() -> bool:
     if not os.path.exists(AUTO_TRADE_FILE):
         return False
-    with open(AUTO_TRADE_FILE) as f:
-        return json.load(f).get("enabled", False)
+    try:
+        with open(AUTO_TRADE_FILE, encoding="utf-8") as f:
+            return json.load(f).get("enabled", False)
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        return False
 
 
 def set_auto_trade(enabled: bool):
@@ -338,9 +354,14 @@ def set_auto_trade(enabled: bool):
 
 def log_trade(ticker: str, side: str, notional: float, score: int, order: dict, ia_reason: str = ""):
     logs = []
-    if os.path.exists(TRADE_LOG_FILE):
-        with open(TRADE_LOG_FILE) as f:
-            logs = json.load(f)
+    if os.path.exists(TRADE_LOG_FILE) and not _trade_log_too_big():
+        try:
+            with open(TRADE_LOG_FILE, encoding="utf-8") as f:
+                logs = json.load(f)
+            if not isinstance(logs, list):
+                logs = []
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError, MemoryError):
+            logs = []   # repart proprement si le fichier est corrompu/trop gros
     logs.insert(0, {
         "date":      datetime.now().isoformat(),
         "ticker":    ticker,
@@ -479,5 +500,18 @@ def auto_execute(alerts: list[dict]) -> list[dict]:
 def get_trade_log() -> list:
     if not os.path.exists(TRADE_LOG_FILE):
         return []
-    with open(TRADE_LOG_FILE) as f:
-        return json.load(f)
+    if _trade_log_too_big():
+        # Fichier emballé (>5 Mo) → ne PAS tenter de le charger (MemoryError /
+        # gel). On le réinitialise pour que le prochain log_trade reparte sain.
+        try:
+            from safe_json import dump_atomic
+            dump_atomic(TRADE_LOG_FILE, [])
+        except Exception:
+            pass
+        return []
+    try:
+        with open(TRADE_LOG_FILE, encoding="utf-8") as f:   # cp1252 par défaut sous Windows
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError, MemoryError):
+        return []   # fichier corrompu/illisible → liste vide plutôt que crash

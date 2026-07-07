@@ -1,7 +1,7 @@
 import os
 from datetime import datetime
 
-import requests
+import http_client
 from dotenv import load_dotenv
 
 import alert_db   # SQLite — remplace alert_history.json
@@ -32,9 +32,14 @@ def _post(embeds: list[dict]) -> bool:
         print("[DISCORD] DISCORD_WEBHOOK_URL manquant dans .env")
         return False
     try:
+        # Discord rend ce timestamp dans le fuseau du LECTEUR → heure toujours
+        # juste dans le pied de chaque embed, indépendamment de la machine.
+        now_iso = datetime.now().astimezone().isoformat()
+        for e in embeds:
+            e.setdefault("timestamp", now_iso)
         for i in range(0, len(embeds), 10):
             chunk = embeds[i:i + 10]
-            resp = requests.post(WEBHOOK_URL, json={"embeds": chunk}, timeout=10)
+            resp = http_client.post(WEBHOOK_URL, json={"embeds": chunk}, timeout=10)
             if resp.status_code not in (200, 204):
                 print(f"[DISCORD ERROR] {resp.status_code} — {resp.text}")
                 return False

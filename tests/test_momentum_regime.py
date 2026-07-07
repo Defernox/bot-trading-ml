@@ -17,8 +17,8 @@ def test_raw_bull(cfg):
 
 
 def test_raw_neutre_vix(cfg):
-    # Close > SMA200 mais VIX en zone 22-28
-    assert raw_regime(110, 105, 100, 24, cfg) == NEUTRE
+    # Close > SMA200 mais VIX dans la bande NEUTRE [vix_bull_max=22, vix_riskoff=23)
+    assert raw_regime(110, 105, 100, 22.5, cfg) == NEUTRE
 
 
 def test_raw_neutre_sma(cfg):
@@ -74,5 +74,5 @@ def test_exposure_caps(cfg):
     closes = list(range(100, 100 + n))
     close_s, vix_s = _series(closes, [15.0] * n)
     out = compute_regime_series(close_s, vix_s, cfg)
-    assert out[out["regime"] == BULL]["exposure_cap"].iloc[-1] == 1.0
+    assert out[out["regime"] == BULL]["exposure_cap"].iloc[-1] == 0.80
     assert out[out["regime"] == RISK_OFF]["exposure_cap"].iloc[0] == 0.25

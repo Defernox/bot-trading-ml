@@ -20,10 +20,12 @@ Clés data TOUTES actives : FRED, NewsAPI, FMP, Alpha Vantage, Polygon (vérif :
 launch_bot.bat → venv\Scripts\python.exe start.py        (live paper ; PAS --ml-dry-run)
   ├─ main.py         Surveillance prix/volume/VIX/insiders + scan whale 1×/j (thread bg)
   ├─ ml_bot.py       Bot ML (signaux XGBoost → risk manager → exécution dual-broker)
-  ├─ discord_bot.py  Bot Discord (Market Explainer Ollama)
   └─ dashboard/app.py  Interface web :8000
 start.py : PYTHONUTF8=1 aux enfants + garde anti-boucle-de-crash (5 relances/2min → pause 5min)
-⚠️ Le venv python.exe est un LAUNCHER → 2 process/script dans Get-Process (1 launcher + 1 réel). NORMAL.
+⚠️ Le venv python.exe est un LAUNCHER → 2 process/script dans Get-Process (1 launcher + 1 réel).
+   3 composants + start.py = 8 python.exe pour UNE instance. NORMAL.
+NB 07/07/2026 : discord_bot.py (explainer Ollama) RETIRÉ du lanceur — il paraphrasait des
+messages déjà pédagogiques (« 👉 En clair »). Fichier conservé ; IA à la demande = onglet IA Chat.
 ```
 
 ### Verrous mono-instance (single_instance.py — sockets localhost)
@@ -70,6 +72,125 @@ start.py : PYTHONUTF8=1 aux enfants + garde anti-boucle-de-crash (5 relances/2mi
   3 tâches planifiées via tools/install_taches_planifiees.ps1 (À LANCER PAR L'UTILISATEUR :
   backup 23h30, watchdog 10 min, momentum paper 22h15). Type alerte SYSTEME (push).
   requirements.txt corrigé (ta, pas pandas-ta) + ruff/matplotlib.
+- **Pooling HTTP (17/06)** : `http_client.py` — `requests.Session` partagée (keep-alive +
+  pool de connexions) pour tous les appels REST récurrents → moins de poignées de main
+  TCP/TLS, appels plus rapides après le premier. ⚠️ **Sécurité ordres** : retries
+  automatiques sur les **GET uniquement** (`allowed_methods={"GET"}`, status 429/5xx) — les
+  **POST d'ordres ne sont JAMAIS rejoués** (zéro doublon). Modules routés : market_data,
+  trading_engine, whale_tracker, ml/execution_engine, ml/alert_system, discord_alert.
+  Les appels Ollama et les scripts one-shot (check_api_keys_live, test_push) restent en
+  `requests` direct (pooling sans intérêt). ⚠️ Tests : patcher `http_client.get/post`
+  (et non plus `requests.get/post`).
+- **Relance auto + optis (18/06)** : `tools/watchdog.py` peut RELANCER le stack si
+  le flag `data/watchdog_autorestart.flag` existe (créé = ON ; son **contenu = délai
+  de grâce en minutes**, défaut 10). 1re détection ne relance jamais (anti-blip) ;
+  relance sur la sonde suivante si arrêt confirmé ≥ grâce. Maintenance volontaire :
+  SUPPRIMER le flag d'abord (sinon le bot revient seul). ⚠️ **Bug corrigé** :
+  `stack_running()` testait par `create_connection` → le backlog (1) du verrou
+  single_instance (qui n'`accept()` jamais) se remplissait au fil des sondes
+  (1/10 min) → faux « stack absent » → aurait relancé/alerté un bot vivant.
+  Désormais test par **BIND** (sémantique exacte du verrou). Tâche planifiée
+  MarketAgent-Watchdog déjà installée (toutes les 10 min).
+  Optis sûres : `market_data._cache` borné (`_CACHE_MAX=256`, purge LRU — les
+  recherches news libres créaient des clés à l'infini) ; `services._build_price`
+  réutilise un seul `yf.Ticker` (history + fast_info). **NON faites volontairement** :
+  parallélisation de la boucle ML (races sur `_cycle_orders`/cash → risque de
+  sur-trading) et passage du dashboard en SSE (gain marginal, polling bien mitigé).
+- **Démarrage auto au boot (18/06)** : tâche `MarketAgent-Startup` (ONLOGON +1 min →
+  `launch_bot.bat`) ajoutée à `tools/install_taches_planifiees.ps1` (4 tâches ; le
+  script s'AUTO-ÉLÈVE en UAC — créer une tâche au logon exige admin). Couvre les
+  redémarrages PC + MAJ Windows (via ARSO = re-connexion auto après update, réglage
+  Windows par défaut). Le verrou mono-instance évite un double lancement.
+  ⚠️ À INSTALLER PAR L'UTILISATEUR : relancer le script installeur (1 UAC à accepter).
+  Non couvert sans connexion auto Windows : reboot/coupure de courant où personne ne
+  se reconnecte (compromis sécurité → décision utilisateur, ÉCARTÉ).
+- **Arrêt manuel + piège SESSION 0 (corrigé 18/06)** : `launch_bot.bat` ré-arme le flag à
+  chaque démarrage (start = bot ON + relance auto ON). ⚠️ Le watchdog tourne en **SESSION 0**
+  (tâche `/sc minute`) ; il relançait le bot EN session 0 → bot **invisible et NON killable**
+  par l'utilisateur (`Stop-Process` « Accès refusé » sans admin). Corrigé :
+  `watchdog._launch_stack` relance via `schtasks /run /tn MarketAgent-Startup` (tâche ONLOGON
+  interactive) → bot dans la session utilisateur, visible/contrôlable. Arrêt propre :
+  `arreter_bot.bat` → `tools/stop_bot.ps1` (**auto-élévation UAC** : supprime le flag +
+  `Stop-Process` tous les python `*market_agent*`, toutes sessions). Fermer la fenêtre seule =
+  arrêt temporaire (relance ~10-20 min). Raccourci Bureau « Market Agent - STOP » → arreter_bot.bat.
+  ⚠️ Les relances watchdog ne sont visibles QUE si la tâche Startup est installée.
+- **Tearsheets — Phase A backtesting (19/06)** : `tearsheet.py` (racine, réutilisable) →
+  rapport HTML quantstats (Sharpe glissant, heatmap rendements mensuels, courbe underwater,
+  distribution, alpha/bêta vs benchmark) à partir de N'IMPORTE QUELLE courbe d'equity.
+  Headless (matplotlib `Agg`), zéro réseau (benchmark passé en argument). Branché au momentum :
+  `python -m momentum.main --mode backtest --tearsheet` → `data/reports/tearsheet_momentum.html`.
+  quantstats 0.0.81 OK py3.14 (ajout pur : matplotlib+seaborn, n'upgrade PAS pandas/numpy).
+  Tests : `test_tearsheet.py` (helper `_to_returns`).
+- **Backtester ML — Phase B (19/06)** : `ml/backtest.py` valide la STRATÉGIE ML end-to-end
+  (le chaînon manquant : seul le classifieur était validé en AUC). Anti-look-ahead STRICT :
+  cible = rendement futur ; WALK-FORWARD (modèle ré-entraîné sur le passé seul, gap=5j →
+  probas 100 % OOS) ; scaler+sélection fittés sur le train ; exécution à l'OPEN J+1 ; coûts
+  fee+slippage. Réutilise feature_engineering / ml_model / risk_manager (Kelly, stops). Sort
+  un `BacktestResult` → mêmes `compute_metrics` + tearsheet + verdict d'acceptation
+  (Sharpe≥1, DD≤25 %, PF≥1.3, bat SPY). CLI : `python -m ml.backtest [--tickers --start --end
+  --folds --history-start --tearsheet]`. ⚠️ Historique borné à 2010+ (sinon le walk-forward
+  part de 1982 via AMD et n'atteint jamais le récent). Limites ASSUMÉES documentées en tête
+  de fichier (fillna médiane, FRED dernière révision, biais du survivant, max_hold). Tests :
+  `test_ml_backtest.py` (régime VIX + acceptation). Sortie : `data/reports/tearsheet_ml_strategy.html`.
+- **Backtest ML — Phase C (19/06)** : fidélité au live + itération rapide.
+  (1) **Kill-switch de drawdown** (`dd_kill`, défaut 15 % = MAX_DD_STOP du live) : bloque les
+  nouvelles entrées tant que le drawdown ≥ seuil (les positions ouvertes restent gérées par
+  leurs stops) → plafonne le DD du backtest (la v1 montrait ~40 % « brut »). (2) **Sensibilité
+  aux coûts** : `--cost-mult` (ex. 2.0). (3) **Cache des probas OOS**
+  (`data/ml_backtest_cache/*.parquet`, `--refresh` pour recalculer) → itérer sur la simulation
+  sans ré-entraîner les centaines de modèles (~5 min). (4) **Dashboard** : tearsheets servis sur
+  `http://localhost:8000/reports/...` (mount statique dans app.py). La sortie CLI affiche les
+  raisons de sortie + les réglages (DD-kill / coûts / max_hold).
+- **Tuning momentum « risque maîtrisé » (objectif B, 20/06)** : `tools/tune_momentum_risk.py`
+  (charge les données 1×, rejoue N variantes, trie par Calmar) + `tools/validate_momentum_config.py`
+  (validation temporelle année/année + 2 moitiés). **Adopté dans `momentum/config.yaml`** :
+  `regime.vix_riskoff 26→23` + `regime.exposure_cap.BULL 1.00→0.80`. Effet validé : DD plein
+  historique **16,8 %→9,8 %**, Calmar **0,48→0,76**, rendement quasi inchangé ; gain robuste
+  **11/15 ans + les 2 moitiés** ; plateau stable 0,76-0,82 (≥0,84 = perdu). Coût : moins d'upside
+  en marché haussier calme. ⚠️ Reste **PAPER-ONLY** (Sharpe ~0,6 < 1). Tests régime mis à jour
+  (nouveaux seuils : NEUTRE = bande [22, 23), cap BULL 0,80).
+- **Option 1 « cœur passif » + bot ML en PAUSE (objectif B, 20/06)** :
+  `tools/backtest_passive_regime.py` (vectorisé, anti-look-ahead = VIX décalé d'1 j) compare
+  SPY ± overlay régime VIX et 60/40 SPY/TLT au SPY buy&hold (2010-2026). Conclusions : le
+  **timing VIX du SPY est quasi-NEUTRE** (coupe DD ET rendement ~1:1, Sharpe ~0,87 inchangé) ;
+  la **DIVERSIFICATION 60/40 est le seul vrai gain risque-ajusté** (Sharpe 0,86→**1,00**, mais
+  DD 27 % car 2022 a frappé actions+obligations). Aucune approche n'atteint « rendement SPY +
+  petit DD ». **Synthèse session** : 60/40 (Sharpe 1,0) > SPY (0,86) > momentum risk-tuné
+  (DD 9,8 %, Sharpe 0,62) > bot ML (sans edge). → **Bot ML mis en PAUSE de trading** :
+  `launch_bot.bat` lance `start.py --ml-dry-run` (signaux calculés, plus d'ordres réels).
+  Effectif au prochain redémarrage du stack.
+  **Exploration diversification (20/06)** : `tools/backtest_passive_regime.py` (multi-actifs
+  SPY/QQQ/IEF/TLT/GLD/DBC, rééquilibrage mensuel, 2007-2026 incluant 2008). Un panier
+  « all-weather » (30 SPY / 40 IEF / 15 GLD / 15 DBC) + overlay régime VIX atteint
+  **Sharpe 0,96 · DD 11,6 %** (vs SPY seul 0,63 · DD 55 %) → objectif B (DD < 20 %, Sharpe ~1)
+  ATTEINT, au prix d'un rendement défensif (~5-7 %). **Conclusion stratégie** : pour
+  « rendement régulier à risque maîtrisé », un PORTEFEUILLE PASSIF DIVERSIFIÉ bat tous les
+  bots ; le momentum risk-tuné peut servir de satellite faible-DD. (Backtests simples : proxies
+  ETF, rééq. mensuel, coûts simplifiés — directionnellement robustes, pas qualité gestion pro.)
+- **Allocateur réactif — Phase 1 (20/06)** : `allocator.py` (+ `tests/test_allocator.py`, 10 tests)
+  tient l'allocation « équilibré » validée (40 SPY / 30 IEF / 15 GLD / 15 DBC) et **pilote
+  l'exposition par le régime VIX** (NORMAL 100 % / STRESS 60 % / CRISE 25 %, seuils 21/28).
+  Stat backtest : Sharpe 0,92 · DD 12,5 % · CAGR 5,9 %. Logique PURE testée (régime, cibles,
+  ordres avec bande de tolérance 3 % ; les actifs HORS cible sont TOUJOURS liquidés).
+  `python allocator.py` = DRY-RUN (défaut, ne place rien) ; **`--live`** = exécution PAPER
+  (Phase 2, 20/06) : ventes AVANT achats (close_position pour les hors-cible / notionnel sinon),
+  **déclencheur** mensuel + changement de régime (`data/allocator_state.json`), garde-fou heures
+  de marché, notif Discord. `--force` rééquilibre hors fenêtre. 14 tests.
+  **Phase 3 (20/06)** : tâche planifiée `MarketAgent-Allocator` (quotidienne 20h00, `--live`)
+  ajoutée à l'installeur — À RÉINSTALLER PAR L'UTILISATEUR. **Dashboard** : endpoint
+  `/api/allocation` (SWR, `routers/trading.py`) + encart « Allocateur » (régime/expo/cible vs
+  réel) sur la page Dashboard (vérifié au preview) ; ETF `IEF/TLT/GLD/DBC` ajoutés à
+  `watchlists.allocation_etf` + `etf_no_insider` → barre de prix + cliquables. **1ᵉʳ
+  rééquilibrage live exécuté** (20/20 ordres). Seul l'allocateur trade l'Alpaca paper (ML en
+  pause `--ml-dry-run`). Preview dashboard : `.claude/launch.json` (config « dashboard-preview »).
+- **Audit complet + correctifs (20/06)** : code sain (ruff 0 sur 16,7k lignes, 0 anti-pattern
+  sécurité, SQL paramétré, secrets en `.env` seulement). Correctifs appliqués : **⚠️ fail-safe
+  paper/live** (`trading_engine` + `ml/execution_engine` : endpoint LIVE seulement si
+  `ALPACA_MODE == "live"` EXACT ; toute autre valeur → PAPER + warning — avant, « ≠ paper →
+  live » basculait en réel sur une simple typo « Paper ») ; **hystérésis du régime** allocateur
+  (`VIX_HYSTERESIS=2` : ne redescend de régime que sous seuil−bande, anti flip-flop ; passe le
+  régime précédent via l'état) ; ruff F401 nettoyé. Mineur restant : `requirements.lock` sans
+  quantstats ; `stream_symbols` ne priorise pas les positions tenues.
 
 ## Structure fichiers
 ```
@@ -143,11 +264,68 @@ tests/  (252 tests)
   Intégré dans ml_bot : `_regime` calculé 1×/cycle, seuil `MIN_PROB+prob_bonus`,
   capital de sizing ×`size_mult`.
 - **DCA passif** (config `dca:`, `ml_bot._maybe_dca`) : la poche passive ne se remplit
-  jamais via les signaux ML → tranche de 2% du cash Alpaca/jour vers SPY si dérive
-  >20 pts sous la cible, demi-tranche en stress, rien en crise, marché US ouvert requis,
-  1 tranche/jour (tampon `data/last_dca.txt`). Ordre via
-  `trading_engine.place_simple_order` (market notional SANS bracket — un stop -8%
-  n'a pas de sens sur de l'accumulation).
+  jamais via les signaux ML → tranche de 2% du cash Alpaca **répartie sur plusieurs ETF**
+  (`etfs:` SPY 45% / QQQ 30% / VT 25%) si dérive >20 pts sous la cible, demi-tranche en
+  stress, rien en crise, marché US ouvert requis. **Espacée de `min_days_between` jours**
+  (défaut 3 — plus quotidien) ; tampon `data/last_dca.txt` (compare les dates).
+  Ordres via `trading_engine.place_simple_order` (market notional SANS bracket, 1 par ETF).
+  Rétro-compat : `etf: SPY` simple encore accepté (`_dca_etf_weights`).
+  ⚠️ Pourquoi multi-ETF + espacé : le DCA quotidien tout-SPY dominait le flux d'ordres
+  et donnait l'impression que "le bot ne trade que du SPY" (alors qu'il tient 13 US + 5 EU).
+
+## Sizing EU / cash IBKR (corrigé 15/06)
+- **Bug qty=1 / notionnel $0** : si IB Gateway avait un hoquet pendant la lecture du
+  compte (`_get_account_state`), `i_cash=0` → budget EU du cycle nul → `size_position`
+  retombait sur `qty=max(1,0)=1`. D'où MC.PA/OR.PA/AIR.PA accumulés 1 action à la fois
+  (~$5k) alors que PANX/KER avaient ~$50k (sizés quand le cash était lu correctement).
+- **Fix 1** : `_last_ibkr_cash` mémorise le dernier cash IBKR connu ; si la lecture
+  échoue OU renvoie 0 alors que NetLiquidation>0, on réutilise cette valeur.
+- **Fix 2** : `MIN_ORDER_NOTIONAL=200` — un ordre sous ce seuil (budget broker ~0) est
+  REPORTÉ au lieu d'être placé à qty=1 (plus de pollution du compte d'ordres).
+- Rappel : les ordres EU s'exécutent bien pendant les heures Euronext ; hors séance →
+  "Marché fermé" (normal). Les positions déjà tenues ne sont pas rachetées (dédup).
+
+## Dashboard : I/O bloquante & fichiers emballés (audit approfondi 16/06)
+- **Règle d'or** : AUCUN handler async ne fait d'I/O bloquante directement dans la
+  boucle uvicorn (mono-thread). Tout passe par `_cached_swr(key, ttl, producer)` ou
+  `asyncio.to_thread(...)`. Sinon un seul appel lent gèle TOUT le dashboard.
+- **Crash page Ordres (corrigé)** : `routers/trading.py` appelait `get_orders`/
+  `get_account`/`get_positions` (Alpaca REST `requests`, timeout 10 s) DANS le handler
+  → la page Ordres, qui poll en boucle, gelait la boucle → HTTP 000 partout. Converti
+  en SWR (cache 5 s, producteurs `_fetch_trading_*`).
+- **trade_log.json à 11 Go (LA cause du crash)** : `get_trade_log` faisait `json.load`
+  sur un fichier de 11 Go (emballement passé) → `MemoryError`/`buffer too large` → route
+  figée. Fix : `_TRADE_LOG_MAX_BYTES=5 Mo` ; au-delà, lecture refusée + réinitialisation
+  auto (lecture ET écriture). Le log est plafonné à 100 entrées. Fichier supprimé.
+- **Autres routes durcies** : `system.py` logs (lisait ml_bot.log 4 Mo en entier → tail
+  par seek de la fin), psutil caché, yf watchlist en thread ; `alerts.py` scan SEC en
+  thread ; `ml.py` signaux + chat yf en thread/SWR.
+- **Executor élargi** : `app.py` (lifespan) fixe un `ThreadPoolExecutor(32)` par défaut
+  — le pool par défaut (~8) saturait au démarrage à froid quand toutes les routes se
+  peuplaient (→ /api/trade-log timeoutait). 
+- **Lecture JSON robuste** : tous les `open(...json)` du trading en `encoding="utf-8"`
+  + try/except (cp1252 par défaut sous Windows cassait sur les accents).
+- **IBKR non bloquant** : `ibkr_account.get_account()` ne reconnecte JAMAIS dans le
+  chemin requête (cache/placeholder instantané ; seul le thread de fond, cooldown 120 s,
+  se connecte). Sinon storm de reconnexions (clientId 9) → dashboard lent/crash.
+
+## Notifications Discord — schéma à 3 niveaux (refonte 17/06)
+- **But** : finir le spam (1 message par signal/cycle). Config `notify` dans config.yaml.
+- **1. Temps réel** (`realtime_types: [ORDRE, STOP, SYSTEME]`) : seuls les ordres
+  réellement exécutés, stops/TP touchés, et alertes système critiques poussent un
+  message Discord immédiat. Reformulés avec une ligne **« 👉 En clair »** (pédagogique).
+- **2. Digest horaire** (`hourly_digest.py`, branché dans la boucle main.py) : tout le
+  reste (signaux ML, mouvements prix/volume/technique, dérive, régime, whales, DCA) est
+  persisté en SQLite et regroupé dans **UN message/heure** pendant la séance US. En-tête
+  P&L + régime. `maybe_send()` auto-planifié (stamp `data/last_digest.txt`).
+- **3. Récap clôture** (`daily_summary.py`, type RESUME) : bilan complet quotidien.
+- **Routage** : `alert_system._route(cat, embed, realtime=)` persiste TOUJOURS (dashboard +
+  digest) et pousse seulement si `realtime` ET catégorie ∈ realtime_types. `send_custom_alert`
+  gardé par `push_types: [ORDRE, STOP, SYSTEME, RESUME, DIGEST]`.
+- **Anti-spam** : `system_error` throttlé 1×/h par (module+message) ; allocation_drift et
+  signaux → digest (avant : chaque cycle). IBKR connect/disconnect → digest (fini le flapping).
+- **Alerte fichiers d'état** (`main._check_state_files`) : alerte SYSTEME temps réel si un
+  JSON d'état > `notify.state_file_max_mb` (50) — détection précoce d'un emballement (cf. 11 Go).
 
 ## Forex — DÉSACTIVÉ (permission IBKR)
 - IBKR rejette (err 201 « levier sur les unités monétaires ») = permission compte, PAS une précaution
@@ -262,6 +440,24 @@ tests/  (252 tests)
 - Tests : `tests/test_momentum_*.py` (42 tests — indicateurs, régime/hystérésis, sizing/plafonds, sorties).
 - Cache OHLCV : `data/momentum_cache/*.parquet` (yfinance daily ajusté).
 
+## Module scalping/ — intraday actions US (05/07/2026) — VERDICT : NON DÉPLOYABLE
+- **Indépendant du stack live** (start.py ne le lance pas). Barres 1-min Alpaca IEX
+  (historique depuis ~mi-2021, cache `data/scalping_cache/*.parquet`, index UTC).
+  Doc complète : `scalping/README.md`. Config : `scalping/config.yaml`.
+- Setups : ORB (cassure du range d'ouverture 15 min, filtres « stock in play »
+  relvol/gap) + VWAP reversion (désactivé : PnL brut NÉGATIF). Moteur événementiel
+  minute pessimiste (stop compté si stop+cible même barre, coûts 3 bps/côté),
+  flat 15h55, stop journalier 2 %, live inexistant dans le CLI.
+- **Backtests 2021→2026 : AUCUNE variante rentable net de coûts.** ORB a un edge
+  brut réel (+30 k$ avant coûts, positif sur 10/10 tickers) mais ~1.5 bps/trade →
+  dévoré par les frais. Meilleur cas (SPY+QQQ, coûts 1 bp) : PF 1.03, Sharpe 0.24.
+  Tableau des itérations v0→C6 dans scalping/README.md. Ni live, NI PAPER.
+  Rappel réel : règle PDT = 25 000 $ min pour day-trader un compte marge US.
+- CLI : `python -m scalping.main --mode backtest|download` (+ `--no-refresh`,
+  `--robustness`, `--set clé=valeur`). Résultats : `data/scalping/backtest_*.csv`.
+- Tests : `tests/test_scalping_basic.py` (7 tests — config, VWAP/OR, remplissages
+  pessimistes, stop même barre, flat EOD, jamais d'overnight).
+
 ## Schémas JSON
 - **alerts.db** : `{ts, type, ticker, title, message, color, data}` — types PRIX VOLUME INSIDER CLUSTER TECHNIQUE VIX MARCHE WHALE ML IBKR
 - **ml_signals.json** : `{ts, ticker, side, prob, model, kelly_f, notional, status, market, broker, features{}}`
@@ -270,6 +466,27 @@ tests/  (252 tests)
 
 ## Pockets allocation cible
 passive_etf 50% · active_stocks 25% · forex_options 15% · cash_reserve 10%
+L'allocateur (allocator.py, tâche planifiée 20h) ne gère QUE la poche passive :
+BUDGET_FRACTION = 0.50 × equity, univers SPY/IEF/GLD/DBC, et il ne liquide JAMAIS
+les positions hors univers (bot ML, DCA). Avant le 07/07 il visait 100 % du compte
+et vendait tout actif hors cible à chaque rééquilibrage (conflit inter-stratégies).
+
+## Audit du 07/07/2026 — horaires, dashboard, config (corrigés)
+- **Horaires notifs unifiés en heure LOCALE** : le digest horaire affichait l'heure de
+  New York, les footers du bot ML l'heure UTC. Tous les embeds Discord portent
+  désormais le champ `timestamp` (rendu par Discord dans le fuseau du lecteur).
+- **ml_signals.json `ts`** : ISO local (`2026-07-07T14:02:00`) ; ancien format
+  "YYYY-MM-DD HH:MM UTC" encore présent dans l'historique, toléré à l'affichage.
+- **Dashboard** : alertes lisaient `a.timestamp` au lieu de `ts` (colonne HEURE vide) ;
+  page ML → colonnes STATUT réel + HEURE ; nouvelle carte « Ordres Alpaca » (la route
+  /api/trading/orders n'était affichée nulle part) ; secteur allocation_etf labellisé.
+- **user_config.json enfin BRANCHÉ** : config.py surcharge watchlists/thresholds depuis
+  user_config.json (écrit par les pages Config/Watchlist) ; main.py lit fast/slow_interval.
+  Avant : réglages dashboard purement cosmétiques. Effet au redémarrage du process.
+- **Rapport ML de 23h UTC retiré** (doublon du Résumé de séance ; il arrivait à 1h du
+  matin) — seul le HTML data/portfolio_report.html est encore généré.
+- **discord_bot.py retiré du lanceur** (voir section Process).
+- Ménage : email_alert.py, test_push.py, data/alert_history.json supprimés.
 
 ## Pièges connus
 - app.py : `ROOT` est une str → `Path(ROOT) / ...`
@@ -312,7 +529,7 @@ FRED_API_KEY=  ALPHAVANTAGE_API_KEY=  NEWSAPI_KEY=  POLYGON_API_KEY=  FMP_API_KE
 # Restantes optionnelles : QUIVER_API_KEY, SEC_EDGAR_USER_AGENT, ANTHROPIC_API_KEY, EMAIL_*
 ```
 
-## Tests — 289/289 ✅
+## Tests — 300+ ✅ (notify_scheme 16, trading_state 6, single_instance 4, market_data 17…)
 ```
 alert_system 27 · api_keys 10 · data_pipeline 29 · discord_filter 11 · feature_engineering 27
 forex_sizing 9 · ibkr_monitor 7 · ibkr_symbols 7 · ibkr_tick 6 · market_data 17 · market_hours 10

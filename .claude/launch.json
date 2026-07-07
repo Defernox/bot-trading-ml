@@ -5,8 +5,7 @@
       "name": "dashboard-preview",
       "runtimeExecutable": "venv\\Scripts\\python.exe",
       "runtimeArgs": ["dashboard/app.py"],
-      "port": 3999,
-      "autoPort": true
+      "port": 8000
     }
   ]
 }

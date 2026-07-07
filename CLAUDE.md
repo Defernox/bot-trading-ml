@@ -10,7 +10,7 @@ en entier systématiquement — y chercher (Grep) la section utile.
 
 ## Commandes essentielles
 ```powershell
-.\venv\Scripts\python.exe -m pytest tests\ -q                 # suite complète (~340 tests)
+.\venv\Scripts\python.exe -m pytest tests\ -q                 # suite complète (~436 tests)
 .\venv\Scripts\python.exe -m momentum.main --mode backtest    # backtest stratégie momentum
 .\venv\Scripts\python.exe -m momentum.main --mode paper       # run paper quotidien
 .\venv\Scripts\python.exe check_api_keys_live.py              # vérifier les clés API
@@ -27,3 +27,8 @@ TOUJOURS `venv\Scripts\python.exe` (jamais `python` global). Lancer pytest depui
 - Secrets dans `.env` uniquement ; `api_keys.py.status()` n'expose jamais les valeurs.
 - Modifs de main.py/ml_bot/dashboard : effectives seulement au redémarrage du stack (le signaler).
 - Trading : seul ml_bot trade ; momentum/ est paper-only, live verrouillé (Sharpe < 1).
+- Dashboard (FastAPI mono-thread) : JAMAIS d'I/O bloquante (requests/yfinance/psutil/
+  lecture fichier/IBKR) dans un handler async → toujours `_cached_swr` ou `asyncio.to_thread`.
+  Un seul appel bloquant gèle tout le dashboard. (Incidents 16/06 : crash page Ordres.)
+- Fichiers JSON d'état (trade_log, snapshots) : garde-fou de taille + try/except à la
+  lecture (un fichier emballé à 11 Go a figé la page Ordres le 16/06).

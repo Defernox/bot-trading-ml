@@ -330,6 +330,30 @@ async function loadPortfolioMetrics(pre = null) {
   } catch {}
 }
 
+async function loadAllocation(pre = null) {
+  try {
+    const d = pre || await fetch('/api/allocation').then(r => r.json());
+    if (!d || d.error) return;
+    const regColor = { NORMAL:'var(--green)', STRESS:'var(--amber)', CRISIS:'var(--red)' }[d.regime] || 'var(--text-2)';
+    document.getElementById('alloc-regime').innerHTML =
+      `<span style="color:${regColor};font-weight:700">● ${d.regime}</span>`
+      + ` <span style="color:var(--text-3)">· VIX ${d.vix ?? '—'} · expo ${d.exposure_pct}%</span>`;
+    let html = '';
+    for (const a of (d.assets || [])) {
+      const dColor = Math.abs(a.current_pct - a.target_pct) < 1 ? 'var(--green)' : 'var(--amber)';
+      html += `<div style="margin-bottom:8px"><div style="display:flex;justify-content:space-between;margin-bottom:3px">`
+        + `<span class="txt-mono txt-xs" style="color:var(--text-2)">${a.ticker} <span style="color:var(--text-3)">cible ${a.weight}%</span></span>`
+        + `<span class="txt-mono txt-xs" style="color:${dColor}">${a.current_pct.toFixed(1)}% <span style="color:var(--text-3)">/ ${a.target_pct.toFixed(1)}%</span></span></div>`
+        + `<div class="alloc-bar"><div class="alloc-fill" style="width:${Math.min(a.current_pct,100)}%;background:var(--cyan)"></div></div></div>`;
+    }
+    if (d.off_target && d.off_target.length)
+      html += `<div class="txt-mono txt-xs" style="color:var(--text-3);margin-top:6px">Hors poche allocateur (bot ML / DCA) : ${d.off_target.map(o => o.ticker).join(', ')}</div>`;
+    html += `<div class="txt-mono txt-xs" style="color:var(--text-3);margin-top:8px;border-top:1px solid var(--border);padding-top:6px">`
+      + `Dernier rééquilibrage : ${d.last_rebalance || '—'} · equity ${Math.round(d.equity || 0).toLocaleString('fr-FR')} $</div>`;
+    document.getElementById('allocator-content').innerHTML = html;
+  } catch {}
+}
+
 async function loadTopMovers(direction = 'up', pre = null) {
   try {
     const d = pre || await fetch(`/api/top-movers?direction=${direction}`).then(r => r.json());
@@ -351,7 +375,8 @@ async function loadRecentAlerts() {
     if (!alerts.length) { document.getElementById('dash-recent-alerts').innerHTML = '<div class="empty-state">Aucune alerte</div>'; return; }
     document.getElementById('dash-recent-alerts').innerHTML = alerts.map(a => {
       const tagCls = getTagClass(a.type);
-      const t = a.timestamp ? new Date(a.timestamp).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'}) : '—';
+      // La base renvoie le champ "ts" (pas "timestamp") — c'était la cause des "—"
+      const t = fmtTs(a.ts);
       return `<div class="alert-row"><span class="alert-time">${t}</span><span class="tag ${tagCls}">${a.type||'—'}</span><span class="alert-msg">${a.message||'—'}</span><span class="txt-mono txt-sm bold" style="text-align:right">${a.ticker?symHtml(a.ticker,''):''}</span></div>`;
     }).join('');
   } catch {}
@@ -375,7 +400,18 @@ async function loadDashChartSPY() {
 }
 
 function getTagClass(type) {
-  return { PRIX:'tag-amber', VOLUME:'tag-cyan', INSIDER:'tag-purple', CLUSTER:'tag-purple', TECHNIQUE:'tag-cyan', VIX:'tag-red', ML:'tag-green', MARCHE:'tag-gray' }[type] || 'tag-gray';
+  return { PRIX:'tag-amber', VOLUME:'tag-cyan', INSIDER:'tag-purple', CLUSTER:'tag-purple', TECHNIQUE:'tag-cyan', VIX:'tag-red', ML:'tag-green', MARCHE:'tag-gray', ORDRE:'tag-green', STOP:'tag-red', SIGNAL:'tag-green', SYSTEME:'tag-red', DERIVE:'tag-amber' }[type] || 'tag-gray';
+}
+
+// Formatte un timestamp (ISO local, ISO UTC ou legacy "YYYY-MM-DD HH:MM UTC")
+// en heure locale fr-FR. Retourne la chaîne brute si non parsable.
+function fmtTs(ts, withDate = false) {
+  if (!ts) return '—';
+  const d = new Date(ts);
+  if (isNaN(d)) return ts;
+  const opts = withDate ? {day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}
+                        : {hour:'2-digit',minute:'2-digit'};
+  return d.toLocaleString('fr-FR', opts);
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -398,7 +434,7 @@ function renderAlerts(alerts) {
   if (!alerts.length) { el.innerHTML = '<div class="empty-state">Aucune alerte</div>'; return; }
   el.innerHTML = alerts.map(a => {
     const tagCls = getTagClass(a.type);
-    const t = a.timestamp ? new Date(a.timestamp).toLocaleString('fr-FR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '—';
+    const t = fmtTs(a.ts, true);
     return `<div class="alert-row"><span class="alert-time">${t}</span><span class="tag ${tagCls}">${a.type||'—'}</span><span class="alert-msg">${a.message||'—'}</span><span class="txt-mono txt-sm bold" style="text-align:right">${a.ticker?symHtml(a.ticker,''):''}</span></div>`;
   }).join('');
 }
@@ -459,14 +495,18 @@ function renderMLSignals() {
     const brokerCls = s.broker==='IBKR'?'brk-ibkr':'brk-alpaca';
     const notional = s.notional>0 ? '$'+Number(s.notional).toLocaleString('fr-FR',{maximumFractionDigits:0}) : '—';
     const kelly = s.kelly_f>0 ? (s.kelly_f*100).toFixed(1)+'%' : '—';
-    return `<div class="ml-sig-row">
+    // STATUT = vrai statut du signal (avant : le modèle s'affichait ici) ;
+    // HEURE = horodatage du signal en heure locale.
+    const statut = s.status || '—';
+    return `<div class="ml-sig-row" title="Modèle : ${s.model||'?'}">
       ${symHtml(s.ticker)}
       <span><span class="brk-badge ${brokerCls}">${s.broker||'—'}</span></span>
       <span><span class="tag ${sideTag}">${sideUp||'—'}</span></span>
       <span class="ml-prob"><span class="ml-prob-bar"><span class="ml-prob-fill" style="width:${Math.min(100,prob)}%;background:${prob>=70?'var(--green)':prob>=60?'var(--amber)':'var(--red)'}"></span></span><b class="${probCls}">${prob.toFixed(1)}%</b></span>
       <span class="txt-amber">${kelly}</span>
       <span class="txt-2">${notional}</span>
-      <span class="txt-2 txt-xs">${s.model||'—'}</span>
+      <span class="txt-2 txt-xs">${statut}</span>
+      <span class="txt-2 txt-xs">${fmtTs(s.ts, true)}</span>
     </div>`;
   }).join('');
 }
@@ -510,7 +550,36 @@ async function loadTrading() {
         : '<div class="empty-state">IB Gateway hors-ligne — relance-le pour voir/trader forex &amp; EU</div>';
     }
   } catch {}
+  loadAlpacaOrders();
   loadTradeLog();
+}
+async function loadAlpacaOrders() {
+  // Ordres broker avec HORAIRES (soumission / exécution) — la route
+  // /api/trading/orders existait côté serveur mais n'était jamais affichée.
+  const el = document.getElementById('alpaca-orders');
+  try {
+    const d = await fetch('/api/trading/orders').then(r=>r.json());
+    const orders = d.orders || [];
+    if (!orders.length) { el.innerHTML = '<div class="empty-state">Aucun ordre récent</div>'; return; }
+    const stCls = s => ({filled:'tag-green', partially_filled:'tag-amber', new:'tag-cyan',
+                         accepted:'tag-cyan', pending_new:'tag-cyan', canceled:'tag-gray',
+                         expired:'tag-gray', rejected:'tag-red'})[s] || 'tag-gray';
+    const rows = orders.map(o => {
+      const side = (o.side||'').toUpperCase();
+      const qty  = o.filled_qty && parseFloat(o.filled_qty) > 0 ? o.filled_qty : (o.qty || o.notional && '$'+Math.round(o.notional) || '—');
+      const px   = o.filled_avg_price ? '$'+parseFloat(o.filled_avg_price).toFixed(2) : '—';
+      return `<tr>
+        <td class="dim">${fmtTs(o.submitted_at, true)}</td>
+        <td>${symHtml(o.symbol)}</td>
+        <td class="${side==='BUY'?'num-up':'num-dn'} bold">${side||'—'}</td>
+        <td>${qty}</td>
+        <td>${px}</td>
+        <td><span class="tag ${stCls(o.status)}">${o.status||'—'}</span></td>
+        <td class="dim">${o.filled_at ? fmtTs(o.filled_at, true) : '—'}</td>
+      </tr>`;
+    }).join('');
+    el.innerHTML = `<table class="t-table"><thead><tr><th>Soumis</th><th>Sym</th><th>Sens</th><th>Qté</th><th>Prix moy.</th><th>Statut</th><th>Exécuté</th></tr></thead><tbody>${rows}</tbody></table>`;
+  } catch { el.innerHTML = '<div class="empty-state" style="color:var(--red)">Erreur de chargement</div>'; }
 }
 // toggleAutoTrade supprimé : le système à règles est retiré (seul le bot ML
 // trade) ; les endpoints refusent désormais toute activation (HTTP 410).
@@ -621,8 +690,8 @@ function quickChart(ticker) { document.getElementById('chart-ticker').value=tick
 // ══════════════════════════════════════════════════════════════
 // WATCHLIST
 // ══════════════════════════════════════════════════════════════
-const SECTOR_LABELS={tech_ia:'Tech IA',semis:'Semiconducteurs',defense:'Défense',matieres_premieres:'Matières premières',energie_ia:'Énergie IA',indices_etf:'Indices / ETF',custom:'Personnalisé'};
-const SECTOR_ICONS={tech_ia:'bi-robot',semis:'bi-cpu',defense:'bi-shield',matieres_premieres:'bi-gem',energie_ia:'bi-lightning',indices_etf:'bi-bar-chart',custom:'bi-star'};
+const SECTOR_LABELS={tech_ia:'Tech IA',semis:'Semiconducteurs',defense:'Défense',matieres_premieres:'Matières premières',energie_ia:'Énergie IA',indices_etf:'Indices / ETF',allocation_etf:'Allocation (oblig. / or / mat. 1res)',custom:'Personnalisé'};
+const SECTOR_ICONS={tech_ia:'bi-robot',semis:'bi-cpu',defense:'bi-shield',matieres_premieres:'bi-gem',energie_ia:'bi-lightning',indices_etf:'bi-bar-chart',allocation_etf:'bi-pie-chart',custom:'bi-star'};
 async function loadWatchlist() {
   const data=await fetch('/api/watchlist').then(r=>r.json()); let html='';
   for (const [sector,tickers] of Object.entries(data)) {
@@ -795,6 +864,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   loadMacroBand();           // bandeau macro FRED (non bloquant)
   await loadDashChartSPY();
   await loadProcessStatus();
+  loadAllocation();
   document.getElementById('last-update').textContent = new Date().toLocaleTimeString('fr-FR');
 
   // ── Refresh TEMPS RÉEL ──────────────────────────────────────────
@@ -818,7 +888,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       // Moins fréquent (toutes les ~32 s) : statut process, courbe, métriques
       if (_tick % 4 === 0) {
         loadProcessStatus();
-        if (_activePage === 'dashboard') { loadPortfolioMetrics(st.metrics); loadRecentAlerts(); }
+        if (_activePage === 'dashboard') { loadPortfolioMetrics(st.metrics); loadRecentAlerts(); loadAllocation(); }
       }
       // Macro FRED toutes les ~5 min (cache serveur 30 min de toute façon)
       if (_tick % 40 === 0) loadMacroBand();

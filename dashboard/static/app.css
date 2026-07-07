@@ -517,7 +517,7 @@ input[type="range"]::-webkit-slider-thumb {
 }
 .seg-tab.active .seg-cnt { background: var(--amber); color: #000; }
 .ml-sig-row {
-  display: grid; grid-template-columns: 72px 64px 56px 1fr 60px 84px 64px;
+  display: grid; grid-template-columns: 72px 64px 56px 1fr 60px 84px 64px 92px;
   align-items: center; gap: 8px; padding: 7px 10px;
   border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 11px;
 }

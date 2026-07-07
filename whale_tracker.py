@@ -36,6 +36,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 
+import http_client
 import requests
 
 try:
@@ -83,7 +84,7 @@ _HEADERS = {"User-Agent": SEC_UA, "Accept-Encoding": "gzip, deflate"}
 def _sec_get(url: str, as_json: bool = True):
     """GET SEC avec User-Agent et rate-limit (10 req/s max imposé par la SEC)."""
     time.sleep(0.12)
-    r = requests.get(url, headers=_HEADERS, timeout=20)
+    r = http_client.get(url, headers=_HEADERS, timeout=20)
     r.raise_for_status()
     return r.json() if as_json else r.text
 

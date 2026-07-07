@@ -29,7 +29,12 @@ echo.
 REM IMPORTANT : on appelle le python du venv DIRECTEMENT.
 REM Pas de "activate" : evite que "python" pointe vers le Python global
 REM ou le stub Microsoft Store (sous-process qui planteraient sans dependances).
-REM (sans --ml-dry-run : le bot ML passe de VRAIS ordres en paper trading)
+REM Bot ML EN TRADING PAPER (argent fictif) : passe de VRAIS ordres sur les
+REM comptes test Alpaca (paper) + IBKR (port 4002 paper) pour valider la
+REM strategie en conditions reelles, sans risque d'argent reel. Objectif :
+REM collecter de la data et voir si la strategie fonctionne en live.
+REM NB : backtest 20/06 = strategie jugee sans edge -> test paper d'observation.
+REM Pour repasser en simulation pure (aucun ordre), remettre "--ml-dry-run".
 venv\Scripts\python.exe start.py
 
 echo.

@@ -114,6 +114,8 @@ class MLBot:
     # Garde-fous d'exécution (anti-burst à l'ouverture)
     MAX_ORDERS_PER_CYCLE: int   = 3     # max 3 ordres par cycle (évite le burst)
     MIN_CASH_RESERVE:     float = 0.10  # garder ≥10% de cash non engagé
+    MIN_ORDER_NOTIONAL:   float = 200.0 # notionnel min d'un ordre (sous ce seuil =
+                                         # budget broker à ~0 → on reporte, pas de qty=1)
     TRADE_IBKR:           bool  = True  # ✅ exécution IBKR (actions EU) validée en live
                                          # (tick Euronext arrondi + routage SMART → ordres remplis).
     TRADE_FOREX:          bool  = False # ⚠️ forex : IBKR rejette (err 201 — synchro permission
@@ -462,7 +464,14 @@ class MLBot:
         if getattr(self, "_cycle_orders", 0) >= self.MAX_ORDERS_PER_CYCLE:
             log.info(f"    [{ticker}] Plafond {self.MAX_ORDERS_PER_CYCLE} ordres/cycle atteint — reporté au prochain cycle")
             return None
-        # 4. Cash restant suffisant SUR LE BON BROKER (US→Alpaca, EU→IBKR)
+        # 4. Ordre dérisoire : budget broker à ~0 (ex. cash IBKR illisible) → le
+        #    sizing retombe sur qty=1 / notionnel $0. On REFUSE plutôt que de
+        #    polluer le compte d'ordres d'1 action (bug MC.PA/OR.PA accumulés 1 à 1).
+        if order.notional < self.MIN_ORDER_NOTIONAL or order.qty < 1:
+            log.info(f"    [{ticker}] Ordre dérisoire (notionnel ${order.notional:,.0f}) — "
+                     f"budget {broker} insuffisant ce cycle, reporté")
+            return None
+        # 5. Cash restant suffisant SUR LE BON BROKER (US→Alpaca, EU→IBKR)
         broker_remaining = getattr(self, "_cycle_cash_by_broker", {}).get(broker, 0)
         if order.notional > broker_remaining:
             log.info(f"    [{ticker}] Cash {broker} insuffisant (reste ${broker_remaining:,.0f}) — skip")
@@ -691,6 +700,7 @@ class MLBot:
 
             # ── IBKR (si connecté) ───────────────────────────────────
             i_equity = i_cash = 0.0
+            i_read_ok = False
             try:
                 ibkr = self.engine.ibkr
                 i_acct = ibkr.get_account()   # dict de tags (NetLiquidation, …)
@@ -698,8 +708,22 @@ class MLBot:
                 i_cash   = float(i_acct.get("TotalCashValue",
                                  i_acct.get("AvailableFunds", 0)) or 0)
                 positions.extend(self._normalize_positions(ibkr.get_positions(), "ibkr"))
+                i_read_ok = i_equity > 0
             except Exception:
                 pass   # IBKR down → on continue avec Alpaca seul
+
+            # Robustesse du cash IBKR : un hoquet de Gateway pendant la lecture
+            # laissait i_cash=0 → budget EU du cycle nul → sizing à qty=1 (notionnel
+            # $0). On garde le dernier cash connu et on l'utilise si la lecture
+            # échoue OU renvoie 0 alors que le compte a clairement de l'equity.
+            if i_read_ok and i_cash > 0:
+                self._last_ibkr_cash = i_cash
+            elif i_equity > 0 and i_cash <= 0:
+                # connecté mais cash illisible → repli sur le dernier connu
+                i_cash = float(getattr(self, "_last_ibkr_cash", 0.0))
+            elif not i_read_ok:
+                # lecture totalement échouée → repli sur le dernier connu
+                i_cash = float(getattr(self, "_last_ibkr_cash", 0.0))
 
             # Cash disponible par broker (pour le sizing par broker)
             self._broker_cash = {"alpaca": a_cash, "ibkr": i_cash}
@@ -761,27 +785,15 @@ class MLBot:
         snapshot: dict,
         positions: list[dict],
     ) -> None:
-        """Envoie le rapport quotidien et génère le rapport HTML."""
-        metrics = self.tracker.current_metrics()
-        latest  = self.tracker.snapshots[-1] if self.tracker.snapshots else {}
+        """Génère le rapport HTML quotidien (data/portfolio_report.html).
 
-        # Top movers depuis les positions ouvertes
-        movers = []
-        for pos in positions:
-            ticker  = pos.get("symbol", "")
-            pnl_pct = float(pos.get("unrealized_plpc", pos.get("pnl_pct", 0)))
-            if ticker:
-                movers.append({"ticker": ticker, "pnl_pct": pnl_pct})
-        movers.sort(key=lambda x: abs(x["pnl_pct"]), reverse=True)
-
-        self.alerts.daily_report(
-            metrics=metrics,
-            allocation=latest.get("pockets", {}),
-            top_movers=movers[:5],
-        )
+        L'embed Discord de 23h UTC (= 1h du matin à Paris) est retiré (07/07) :
+        il faisait doublon avec le « Résumé de séance » de daily_summary.py
+        envoyé après la clôture US, qui couvre déjà marché + portefeuille +
+        trades ML + activité watchlist."""
         self.tracker.generate_html_report()
         self.last_daily = datetime.now(timezone.utc)
-        log.info("Rapport quotidien envoyé")
+        log.info("Rapport HTML quotidien généré")
 
     # ── Régime de marché & DCA passif ──────────────────────────────────────
 
@@ -806,11 +818,11 @@ class MLBot:
 
     def _maybe_dca(self, snapshot: dict) -> None:
         """
-        DCA automatique vers la poche passive_etf (cible 50%) :
-        la poche est à ~1% — le bot n'achète que sur signaux ML et SPY/QQQ
-        dépassent rarement le seuil → le cash dort. On comble par tranches
-        quotidiennes de tranche_pct (2%) du capital Alpaca, demi-tranche en
-        régime stress, rien en crise. 1 tranche par jour maximum.
+        DCA automatique vers la poche passive_etf (cible 50%) : le bot n'achète
+        que sur signaux ML et SPY/QQQ passent rarement le seuil → le cash dort.
+        On comble par tranches de tranche_pct (2%) du cash Alpaca, RÉPARTIES sur
+        plusieurs ETF (SPY/QQQ/VT), espacées de min_days_between jours, demi-tranche
+        en stress, rien en crise.
         """
         cfg = (self.cfg.get("dca") or {})
         if not cfg.get("enabled", False):
@@ -819,11 +831,15 @@ class MLBot:
         if not regime.get("allow_new", True):
             return                                   # crise → pas d'accumulation
 
-        # 1 tranche par jour max (persistant à travers les redémarrages)
-        today = datetime.now(timezone.utc).date().isoformat()
+        # Espacement : au moins min_days_between jours depuis la dernière tranche
+        # (persistant à travers les redémarrages via data/last_dca.txt)
+        today = datetime.now(timezone.utc).date()
+        min_days = int(cfg.get("min_days_between", 3))
         try:
-            if self._DCA_STAMP.exists() and self._DCA_STAMP.read_text().strip() == today:
-                return
+            if self._DCA_STAMP.exists():
+                last = datetime.fromisoformat(self._DCA_STAMP.read_text().strip()).date()
+                if (today - last).days < min_days:
+                    return
         except Exception:
             pass
 
@@ -854,40 +870,66 @@ class MLBot:
         tranche = alpaca_cash * float(cfg.get("tranche_pct", 0.02))
         if regime["regime"] == "stress":
             tranche *= float(cfg.get("stress_factor", 0.5))
-        etf = cfg.get("etf", "SPY")
         if tranche < 50:                              # trop petit pour valoir un ordre
             return
 
-        log.info(f"  DCA passif : achat {etf} ${tranche:,.0f} "
+        # Répartition sur plusieurs ETF (diversifie l'accumulation passive)
+        weights = _dca_etf_weights(cfg)
+        legs = [(sym, round(tranche * w, 2)) for sym, w in weights.items()
+                if tranche * w >= 1.0]               # Alpaca : notionnel ≥ $1
+        if not legs:
+            return
+
+        legs_str = ", ".join(f"{s} ${a:,.0f}" for s, a in legs)
+        log.info(f"  DCA passif : {legs_str} "
                  f"(poche {passive_val/total:.1%} vs cible {target:.0%}, régime {regime['regime']})")
         if self.dry_run:
-            log.info("  DCA : [DRY-RUN] ordre non envoyé")
+            log.info("  DCA : [DRY-RUN] ordres non envoyés")
             return
-        try:
-            from trading_engine import log_trade, place_simple_order
-            result = place_simple_order(etf, "buy", round(tranche, 2))
-            self._DCA_STAMP.parent.mkdir(exist_ok=True)
-            self._DCA_STAMP.write_text(today)
-            log.info(f"  DCA : ordre envoyé (id {result.get('id', '?')})")
-            try:   # page Ordres + attribution par stratégie
-                log_trade(etf, "buy", round(tranche, 2), score=0,
-                          order=result, ia_reason="DCA passif")
-            except Exception:
-                log.debug("trade_log DCA non mis à jour", exc_info=True)
+
+        from trading_engine import log_trade, place_simple_order
+        placed = []
+        for sym, amount in legs:
             try:
-                from discord_alert import send_custom_alert
-                send_custom_alert(
-                    alert_type="ML",
-                    title=f"🧺 DCA passif : achat {etf} ${tranche:,.0f}",
-                    message=(f"Rééquilibrage automatique de la poche passive "
-                             f"({passive_val/total:.1%} → cible {target:.0%}). "
-                             f"Régime {regime['regime']}, 1 tranche/jour."),
-                    color="blue",
-                )
-            except Exception:
-                pass
-        except Exception as e:
-            log.warning(f"  DCA : échec ordre {etf} : {e}")
+                result = place_simple_order(sym, "buy", amount)
+                placed.append((sym, amount))
+                log.info(f"  DCA : {sym} ${amount:,.0f} envoyé (id {result.get('id', '?')})")
+                try:
+                    log_trade(sym, "buy", amount, score=0, order=result, ia_reason="DCA passif")
+                except Exception:
+                    log.debug("trade_log DCA non mis à jour", exc_info=True)
+            except Exception as e:
+                log.warning(f"  DCA : échec ordre {sym} : {e}")
+
+        if not placed:
+            return                                    # rien n'est passé → pas de tampon
+        # Tampon quotidien posé seulement si au moins une jambe a réussi
+        self._DCA_STAMP.parent.mkdir(exist_ok=True)
+        self._DCA_STAMP.write_text(today.isoformat())
+        try:
+            from discord_alert import send_custom_alert
+            total_placed = sum(a for _, a in placed)
+            send_custom_alert(
+                alert_type="ML",
+                title=f"🧺 DCA passif : ${total_placed:,.0f} réparti",
+                message=(f"{', '.join(f'{s} ${a:,.0f}' for s, a in placed)}. "
+                         f"Poche passive {passive_val/total:.1%} → cible {target:.0%}, "
+                         f"régime {regime['regime']}, 1 tranche / {min_days} j."),
+                color="blue",
+            )
+        except Exception:
+            pass
+
+
+# ── Helpers DCA ────────────────────────────────────────────────────────────────
+
+def _dca_etf_weights(cfg: dict) -> dict[str, float]:
+    """Répartition normalisée de la tranche DCA (rétro-compat `etf:` simple)."""
+    etfs = cfg.get("etfs")
+    if not etfs:
+        return {cfg.get("etf", "SPY"): 1.0}
+    total = sum(float(w) for w in etfs.values()) or 1.0
+    return {sym: float(w) / total for sym, w in etfs.items()}
 
 
 # ── Garde mono-instance (empêche 2 bots = ordres en double) ────────────────────

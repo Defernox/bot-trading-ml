@@ -55,6 +55,12 @@ def run_backtest(cfg: dict, args) -> int:
     print("  Critères d'acceptation :",
           " · ".join(f"{k}={'✅' if v else '❌'}" for k, v in checks.items()))
     render_html(result, metrics, mc, checks)
+    if args.tearsheet:
+        import tearsheet
+        path = tearsheet.generate(result.equity, name="momentum",
+                                  benchmark=result.benchmark,
+                                  title="Momentum — backtest")
+        print(f"  Tearsheet HTML : {path}")
     return 0 if checks["ALL_PASS"] else 1
 
 
@@ -97,6 +103,8 @@ def main() -> int:
     parser.add_argument("--end", default=None)
     parser.add_argument("--walk-forward", action="store_true")
     parser.add_argument("--robustness", action="store_true")
+    parser.add_argument("--tearsheet", action="store_true",
+                        help="backtest : génère un tearsheet HTML (quantstats)")
     parser.add_argument("--config", default=None, help="chemin config.yaml alternatif")
     parser.add_argument("--set", action="append", default=[], metavar="CLE=VALEUR",
                         help="surcharge ponctuelle, ex. --set risk.risk_per_trade=0.012")

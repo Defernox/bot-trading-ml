@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+import http_client
 import requests
 
 log = logging.getLogger("alert_system")
@@ -75,13 +76,16 @@ def _send_embed(embed: dict, username: str = BOT_NAME) -> bool:
         log.warning("DISCORD_WEBHOOK_URL non configurée — alerte non envoyée")
         return False
 
+    # Discord affiche ce timestamp dans le fuseau horaire du LECTEUR → l'heure
+    # est toujours juste, quel que soit le fuseau de la machine qui envoie.
+    embed.setdefault("timestamp", datetime.now(timezone.utc).isoformat())
     payload = {
         "username":   username,
         "avatar_url": AVATAR_URL,
         "embeds":     [embed],
     }
     try:
-        resp = requests.post(WEBHOOK_URL, json=payload, timeout=10)
+        resp = http_client.post(WEBHOOK_URL, json=payload, timeout=10)
         resp.raise_for_status()
         return True
     except requests.RequestException as e:
@@ -95,12 +99,58 @@ def _send_plain(message: str, username: str = BOT_NAME) -> bool:
         return False
     payload = {"username": username, "content": message}
     try:
-        resp = requests.post(WEBHOOK_URL, json=payload, timeout=10)
+        resp = http_client.post(WEBHOOK_URL, json=payload, timeout=10)
         resp.raise_for_status()
         return True
     except requests.RequestException as e:
         log.error(f"Erreur envoi Discord : {e}")
         return False
+
+
+# ── Routage temps réel / digest (refonte 17/06) ──────────────────────────────
+# Chaque alerte est TOUJOURS persistée (dashboard + digest horaire). Elle n'est
+# POUSSÉE en direct sur Discord que si sa catégorie est dans notify.realtime_types
+# (ORDRE, STOP, SYSTEME). Le reste (SIGNAL, DERIVE, …) est repris dans le digest
+# horaire → fini le spam d'un message par signal/cycle.
+
+def _realtime_allowed(category: str) -> bool:
+    try:
+        from config import NOTIFY
+        rt = NOTIFY.get("realtime_types")
+        if not rt:
+            return True   # config absente → comportement historique (push)
+        return category.upper() in {str(t).upper() for t in rt}
+    except Exception:
+        return True
+
+
+def _persist_db(category: str, ticker: str, title: str, message: str,
+                color_int: int, data: Optional[dict] = None) -> None:
+    """Enregistre l'alerte en SQLite (dashboard + source du digest horaire)."""
+    try:
+        import alert_db
+        alert_db.insert_alerts([{
+            "ts":      datetime.now().isoformat(timespec="seconds"),
+            "type":    category.upper(),
+            "ticker":  ticker or "",
+            "title":   title,
+            "message": message,
+            "color":   "#%06x" % color_int,
+            "data":    data or {},
+        }])
+    except Exception as e:
+        log.debug(f"[alert persist] {e}")
+
+
+def _route(category: str, embed: dict, *, ticker: str = "", message: str = "",
+           data: Optional[dict] = None, realtime: bool = False) -> bool:
+    """Persiste l'alerte puis la pousse seulement si temps réel & autorisée."""
+    _persist_db(category, ticker, embed.get("title", ""),
+                message or embed.get("description", ""),
+                embed.get("color", _COLOR["neutral"]), data)
+    if realtime and _realtime_allowed(category):
+        return _send_embed(embed)
+    return True   # sinon : vit sur le dashboard + digest horaire
 
 
 # ── Formatters ─────────────────────────────────────────────────────────────────
@@ -114,7 +164,11 @@ def _fmt_price(v: float, currency: str = "$") -> str:
 
 
 def _now_str() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    # Heure LOCALE pour l'affichage (les footers en UTC décalaient toutes les
+    # heures de 1-2 h pour l'utilisateur). L'heure exacte machine-lisible est
+    # portée par le champ "timestamp" de l'embed (rendu par Discord dans le
+    # fuseau du lecteur).
+    return datetime.now().strftime("%d/%m/%Y %H:%M")
 
 
 # ── Alertes spécialisées ───────────────────────────────────────────────────────
@@ -188,7 +242,9 @@ class MLAlertSystem:
         }
         log.info(f"[ALERT] Signal {side_label} {ticker} | prob={prob:.1%}")
         _log_ml_signal({
-            "ts":      _now_str(),
+            # ISO local (cohérent avec alert_db et trade_log) — l'ancien format
+            # "YYYY-MM-DD HH:MM UTC" n'était ni triable ni parsable proprement.
+            "ts":      datetime.now().isoformat(timespec="seconds"),
             "ticker":  ticker,
             "side":    side,
             "prob":    round(prob, 4),
@@ -198,7 +254,10 @@ class MLAlertSystem:
             "status":  "signal",
             "features": {k: round(float(v), 4) for k, v in (features or {}).items()},
         })
-        return _send_embed(embed)
+        # Catégorie SIGNAL → digest horaire (pas de push individuel = fini le spam)
+        return _route("SIGNAL", embed, ticker=ticker,
+                      message=f"{side_label} prob {prob:.0%}",
+                      data={"prob": prob, "notional": notional}, realtime=False)
 
     # ── Ordre exécuté ─────────────────────────────────────────────────────
 
@@ -209,11 +268,11 @@ class MLAlertSystem:
         Args:
             result : dict retourné par ExecutionEngine.execute_signal()
         """
-        ticker  = result.get("ticker", "?")
+        ticker  = result.get("ticker") or result.get("symbol", "?")
         side    = result.get("side", "buy")
         broker  = result.get("broker", "?")
         qty     = result.get("qty", 0)
-        entry   = result.get("entry_price", 0)
+        entry   = result.get("entry_price") or result.get("entry") or 0
         sl      = result.get("stop_loss", 0)
         tp      = result.get("take_profit", 0)
         notional = result.get("notional", 0)
@@ -236,15 +295,22 @@ class MLAlertSystem:
         if notional:
             fields.append({"name": "Notionnel", "value": f"${notional:,.0f}", "inline": True})
 
+        sens = "achat" if side == "buy" else "vente"
+        en_clair = (f"👉 En clair : {sens} de {qty} {ticker} à ~${entry:,.2f}"
+                    + (f" (sécurité : revente auto si ça tombe à ${sl:,.2f} ou monte à ${tp:,.2f})."
+                       if sl and tp else ".")
+                    + (" — simulation, aucun argent réel." if dry_run else ""))
         embed = {
             "title":       f"{emoji} Ordre exécuté{dry_tag} — {ticker}",
-            "description": f"Ordre **{side.upper()}** sur **{ticker}** via {broker}",
+            "description": f"Ordre **{side.upper()}** sur **{ticker}** via {broker}\n{en_clair}",
             "color":       color,
             "fields":      fields,
-            "footer":      {"text": f"ML Bot • {_now_str()}"},
+            "footer":      {"text": f"ML Bot • {_now_str()} • Pas un conseil financier"},
         }
         log.info(f"[ALERT] Ordre exécuté {side} {ticker} @ {entry:.2f}")
-        return _send_embed(embed)
+        return _route("ORDRE", embed, ticker=ticker,
+                      message=f"{side.upper()} {qty}×{ticker} @ ${entry:,.2f}",
+                      data=result, realtime=True)
 
     # ── Stop touché / Take-profit ──────────────────────────────────────────
 
@@ -265,19 +331,27 @@ class MLAlertSystem:
             emoji, color, label = "🛑", _COLOR["sell"], "Stop-loss déclenché"
 
         pnl_str = f"{pnl_pct:+.2%}"
+        gain = pnl_pct >= 0
+        en_clair = (f"👉 En clair : la position {ticker} a été revendue automatiquement "
+                    + ("avec un GAIN" if gain else "à PERTE")
+                    + f" de {pnl_str} (entrée ${entry:,.2f} → sortie ${exit_price:,.2f}). "
+                    + ("Objectif de gain atteint." if stop_type == "take_profit"
+                       else "Filet de sécurité déclenché pour limiter la perte."))
         embed = {
             "title":       f"{emoji} {label} — {ticker}",
-            "description": f"Position **{ticker}** fermée automatiquement",
+            "description": f"Position **{ticker}** fermée automatiquement\n{en_clair}",
             "color":       color,
             "fields": [
                 {"name": "Prix d'entrée", "value": f"${entry:,.2f}",    "inline": True},
                 {"name": "Prix de sortie","value": f"${exit_price:,.2f}","inline": True},
                 {"name": "P&L",           "value": pnl_str,             "inline": True},
             ],
-            "footer": {"text": f"ML Bot • {_now_str()}"},
+            "footer": {"text": f"ML Bot • {_now_str()} • Pas un conseil financier"},
         }
         log.info(f"[ALERT] {label} {ticker} | P&L={pnl_str}")
-        return _send_embed(embed)
+        return _route("STOP", embed, ticker=ticker,
+                      message=f"{label} {ticker} P&L {pnl_str}",
+                      data={"pnl_pct": pnl_pct, "type": stop_type}, realtime=True)
 
     # ── Dérive d'allocation ────────────────────────────────────────────────
 
@@ -307,7 +381,9 @@ class MLAlertSystem:
             "footer":      {"text": f"ML Bot • {_now_str()}"},
         }
         log.warning(f"[ALERT] Dérive allocation : {len(alerts)} poche(s)")
-        return _send_embed(embed)
+        # DERIVE → digest seulement (se déclenchait à CHAQUE cycle = spam majeur)
+        return _route("DERIVE", embed, message=f"{len(alerts)} poche(s) en dérive",
+                      data={"alerts": alerts}, realtime=False)
 
     # ── Drawdown critique ─────────────────────────────────────────────────
 
@@ -334,8 +410,13 @@ class MLAlertSystem:
             embed["fields"].append(
                 {"name": "Valeur courante", "value": f"${portfolio_value:,.0f}", "inline": True}
             )
+        embed["description"] += (f"\n👉 En clair : le portefeuille a reculé de "
+                                 f"{abs(current_dd):.0%} depuis son plus haut — le bot se met "
+                                 f"en prudence (plus de nouvelles entrées).")
         log.critical(f"[ALERT] Drawdown critique : {current_dd:.1%}")
-        return _send_embed(embed)
+        # SYSTEME → temps réel (rare et important pour le capital)
+        return _route("SYSTEME", embed, message=f"Drawdown {current_dd:.1%}",
+                      data={"dd": current_dd}, realtime=True)
 
     # ── Rapport quotidien ─────────────────────────────────────────────────
 
@@ -411,8 +492,18 @@ class MLAlertSystem:
 
     # ── Erreur système ────────────────────────────────────────────────────
 
+    _err_throttle: dict = {}   # (module,erreur) → dernier envoi (anti-spam par cycle)
+
     def system_error(self, module: str, error: str, context: str = "") -> bool:
-        """Alerte d'erreur système (module planté, API down, etc.)."""
+        """Alerte d'erreur système (module planté, API down, etc.).
+        Anti-spam : une même erreur (module+message) n'est poussée qu'1×/heure."""
+        import time as _t
+        key = f"{module}:{error[:80]}"
+        now = _t.monotonic()
+        last = self._err_throttle.get(key, 0)
+        throttled = (now - last) < 3600
+        self._err_throttle[key] = now
+
         desc = f"**Module :** `{module}`\n**Erreur :** {error}"
         if context:
             desc += f"\n**Contexte :** {context}"
@@ -423,7 +514,9 @@ class MLAlertSystem:
             "footer":      {"text": f"ML Bot • {_now_str()}"},
         }
         log.error(f"[ALERT] Erreur système dans {module}: {error}")
-        return _send_embed(embed)
+        # Persisté toujours ; poussé en temps réel sauf si déjà signalé < 1h
+        return _route("SYSTEME", embed, message=f"{module}: {error[:120]}",
+                      data={"module": module}, realtime=not throttled)
 
     # ── Démarrage / arrêt ─────────────────────────────────────────────────
 

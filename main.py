@@ -30,7 +30,7 @@ from log_setup import setup_logging
 log = setup_logging("main")   # logs/main.log rotatif + console
 
 import alpaca_stream   # démarre le WebSocket Alpaca en arrière-plan
-from config import NOTIFY, STOCKS, WATCHLISTS
+from config import NOTIFY, STOCKS, USER_INTERVALS, WATCHLISTS
 from price_monitor     import check_price_change, get_pct_change
 from volume_monitor    import check_volume_spike
 from insider_monitor   import check_insider_trades
@@ -41,11 +41,61 @@ from alert_dedup       import already_sent, mark_sent
 from discord_alert     import send_alerts
 from trading_engine    import auto_execute, is_auto_trade_enabled
 
-# Délai minimum entre deux vérifications techniques/insiders (données journalières)
-SLOW_CHECK_INTERVAL = timedelta(hours=1)
+# Intervalles pilotés par le dashboard (page Config → user_config.json) :
+#   slow_interval = délai min entre deux vérifs techniques/insiders (défaut 60 min)
+#   fast_interval = pause entre deux passages complets (défaut : quasi-continu, 2 s)
+SLOW_CHECK_INTERVAL = timedelta(minutes=int(USER_INTERVALS.get("slow_interval", 60)))
+_fast_min = int(USER_INTERVALS.get("fast_interval", 0))
+PASS_PAUSE_SEC = _fast_min * 60 if _fast_min > 0 else 2
 
 last_slow_check: datetime | None = None
 last_whale_scan_date: str | None = None   # scan 13F : 1×/jour (données trimestrielles)
+
+# ── Surveillance taille des fichiers d'état (anti-emballement) ───────────────
+import os as _os
+_STATE_FILES = [
+    "trade_log.json", "data/ml_signals.json", "data/portfolio_snapshots.json",
+    "data/whale_holdings.json", "logs/ml_trades.json", "data/ml_trades.json",
+]
+_state_alert_day: dict[str, str] = {}   # fichier → jour de dernière alerte (anti-spam)
+
+
+def _check_state_files() -> None:
+    """Alerte SYSTÈME (temps réel) si un JSON d'état dépasse la taille max — détection
+    précoce d'un emballement comme le trade_log.json de 11 Go (16/06). 1 alerte/jour/fichier."""
+    try:
+        max_mb = float(NOTIFY.get("state_file_max_mb", 50))
+    except Exception:
+        max_mb = 50.0
+    base = _os.path.dirname(_os.path.abspath(__file__))
+    today = datetime.now().strftime("%Y-%m-%d")
+    for rel in _STATE_FILES:
+        path = _os.path.join(base, rel)
+        try:
+            if not _os.path.exists(path):
+                continue
+            size_mb = _os.path.getsize(path) / (1024 * 1024)
+        except OSError:
+            continue
+        if size_mb <= max_mb:
+            continue
+        if _state_alert_day.get(rel) == today:
+            continue   # déjà alerté aujourd'hui
+        _state_alert_day[rel] = today
+        log.error(f"[STATE] {rel} = {size_mb:.0f} Mo (> {max_mb:.0f}) — emballement probable")
+        try:
+            from discord_alert import send_custom_alert
+            send_custom_alert(
+                alert_type="SYSTEME",
+                title=f"🚨 Fichier d'état anormalement gros — {rel}",
+                message=(f"**{rel}** atteint **{size_mb:,.0f} Mo** (seuil {max_mb:.0f} Mo).\n"
+                         f"👉 En clair : un fichier interne grossit anormalement — possible "
+                         f"emballement (écritures en boucle). À vérifier avant qu'il sature "
+                         f"le disque ou bloque le dashboard."),
+                color="red",
+            )
+        except Exception as e:
+            log.debug(f"alerte taille fichier non envoyée : {e}")
 
 # Nombre de workers pour les pré-fetches yfinance (pas de rate-limit)
 _YFINANCE_WORKERS = min(10, len(STOCKS))
@@ -299,12 +349,26 @@ def main():
             except Exception:
                 log.exception("Slow checks en échec — réessai dans 60 min")
 
+        # ── Digest horaire (1 message/heure en séance — regroupe signaux,
+        #    mouvements, P&L ; remplace le spam d'1 message par signal) ───────
+        try:
+            import hourly_digest
+            hourly_digest.maybe_send()
+        except Exception:
+            log.exception("Digest horaire en échec")
+
         # ── Résumé journalier (1×/jour après la clôture US, tampon interne) ─
         try:
             import daily_summary
             daily_summary.maybe_send()
         except Exception:
             log.exception("Résumé journalier en échec")
+
+        # ── Surveillance taille des fichiers d'état (anti-emballement) ──────
+        try:
+            _check_state_files()
+        except Exception:
+            log.debug("check state files en échec", exc_info=True)
 
         # ── Suivi whales (13F SEC) : une fois par jour, en arrière-plan ────
         today_str = datetime.now().strftime("%Y-%m-%d")
@@ -322,8 +386,8 @@ def main():
             except Exception:
                 log.exception("Trading auto en échec")
 
-        # Petite pause pour ne pas écraser les logs
-        time.sleep(2)
+        # Pause entre passages (configurable via le dashboard, page Config)
+        time.sleep(PASS_PAUSE_SEC)
 
 
 if __name__ == "__main__":

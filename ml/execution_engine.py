@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+import http_client
 import requests
 from dotenv import load_dotenv
 
@@ -121,7 +122,11 @@ class AlpacaBroker(BrokerBase):
         self.api_key    = os.getenv("ALPACA_API_KEY", "")
         self.secret_key = os.getenv("ALPACA_SECRET_KEY", "")
         self.mode       = os.getenv("ALPACA_MODE", "paper")
-        self.base_url   = self.PAPER_URL if self.mode == "paper" else self.LIVE_URL
+        # Fail-safe : LIVE uniquement si "live" explicite ; toute autre valeur → PAPER.
+        _live = self.mode.strip().lower() == "live"
+        if self.mode.strip().lower() not in ("paper", "live"):
+            log.warning(f"ALPACA_MODE='{self.mode}' inconnu → repli sur PAPER")
+        self.base_url   = self.LIVE_URL if _live else self.PAPER_URL
 
         if not self.api_key or not self.secret_key:
             raise EnvironmentError("ALPACA_API_KEY / ALPACA_SECRET_KEY manquants dans .env")
@@ -136,7 +141,7 @@ class AlpacaBroker(BrokerBase):
     def _get(self, path: str, params: dict | None = None) -> dict | list:
         for attempt in range(self.RETRY_MAX):
             try:
-                r = requests.get(
+                r = http_client.get(
                     f"{self.base_url}{path}",
                     headers=self._headers(),
                     params=params,
@@ -153,7 +158,7 @@ class AlpacaBroker(BrokerBase):
     def _post(self, path: str, payload: dict) -> dict:
         for attempt in range(self.RETRY_MAX):
             try:
-                r = requests.post(
+                r = http_client.post(
                     f"{self.base_url}{path}",
                     headers=self._headers(),
                     json=payload,
@@ -650,13 +655,16 @@ class ExecutionEngine:
             result = {
                 "broker":       broker_name,
                 "symbol":       order.ticker,
+                "ticker":       order.ticker,        # alias (alert_system lit "ticker")
                 "side":         order.side,
                 "qty":          order.qty,
+                "entry_price":  order.entry_price,   # manquait → notif affichait $0.00
                 "notional":     order.notional,
                 "stop_loss":    order.stop_loss,
                 "take_profit":  order.take_profit,
                 "order_id":     "DRY_RUN",
                 "status":       "simulated",
+                "dry_run":      True,
                 "timestamp":    datetime.now(timezone.utc).isoformat(),
             }
         else:
@@ -677,11 +685,19 @@ class ExecutionEngine:
                 stop_price        = order.stop_loss,
                 take_profit_price = order.take_profit,
             )
+            # Prix de remplissage réel si Alpaca le renvoie, sinon prix d'entrée estimé
+            fill = raw.get("filled_avg_price") or raw.get("filled_avg") or 0
+            try:
+                entry = float(fill) or float(order.entry_price)
+            except (TypeError, ValueError):
+                entry = float(order.entry_price)
             result = {
                 "broker":       broker_name,
                 "symbol":       order.ticker,
+                "ticker":       order.ticker,        # alias (alert_system lit "ticker")
                 "side":         order.side,
                 "qty":          order.qty,
+                "entry_price":  entry,               # manquait → notif affichait $0.00
                 "notional":     order.notional,
                 "stop_loss":    order.stop_loss,
                 "take_profit":  order.take_profit,

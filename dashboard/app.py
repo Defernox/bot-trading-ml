@@ -16,6 +16,8 @@ Architecture (découpage du 12/06/2026) :
 import asyncio
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse
@@ -41,7 +43,20 @@ from routers import ml as ml_router
 from routers import system as system_router
 from routers import trading as trading_router
 
-app = FastAPI(title="Market Dashboard")
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    # Pool de threads large pour TOUTE l'I/O bloquante déportée (asyncio.to_thread
+    # / _cached_swr) : Alpaca REST, yfinance, psutil, lecture logs, SQLite, IBKR…
+    # Le pool par défaut (~8 workers) saturait au démarrage à froid quand toutes
+    # les routes se peuplaient en même temps → certaines requêtes (ex. /api/trade-log)
+    # timeoutaient. 32 workers = marge confortable. (Audit du 16/06.)
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=32,
+                                                 thread_name_prefix="dash-io"))
+    yield
+
+
+app = FastAPI(title="Market Dashboard", lifespan=_lifespan)
 
 # Compression des réponses JSON (~70-80 % de réduction sur les payloads)
 app.add_middleware(GZipMiddleware, minimum_size=500)
@@ -64,6 +79,12 @@ templates = Jinja2Templates(env=_jinja_env)
 # Le paramètre ?v=<mtime> casse le cache à chaque modification de fichier.
 _STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
+
+# Rapports de backtest (tearsheets HTML momentum / ML) — accès direct, ex. :
+#   http://localhost:8000/reports/tearsheet_ml_strategy.html
+_REPORTS_DIR = os.path.join(ROOT, "data", "reports")
+os.makedirs(_REPORTS_DIR, exist_ok=True)
+app.mount("/reports", StaticFiles(directory=_REPORTS_DIR), name="reports")
 
 
 def _asset_version() -> int:
