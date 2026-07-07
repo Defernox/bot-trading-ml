@@ -174,7 +174,16 @@ class PortfolioTracker:
             pocket_name = self.POCKET_MAP.get(ticker, "active_stocks")
             self.pockets[pocket_name].add_position(ticker, mv)
 
-        # Calcul des métriques
+        # UN snapshot PAR JOUR (corrigé 07/07/2026) : la dernière mise à jour du
+        # jour remplace celle d'avant. Avant, un snapshot était AJOUTÉ à chaque
+        # cycle (5 min) alors que toutes les métriques supposent des points
+        # quotidiens → daily_return ≈ 0 (« +0.00% aujourd'hui »), Sharpe 30j
+        # calculé sur 2h30 de données, graphe « 90 jours » couvrant ~30 h.
+        # Le pop AVANT _build_snapshot garantit que snapshots[-1] = la veille
+        # → daily_return/Sharpe/drawdown redeviennent réellement quotidiens.
+        today = datetime.now(timezone.utc).date().isoformat()
+        if self.snapshots and str(self.snapshots[-1].get("timestamp", ""))[:10] == today:
+            self.snapshots.pop()
         snapshot = self._build_snapshot(portfolio_value, cash)
         self.snapshots.append(snapshot)
         self._save_snapshots()
@@ -188,20 +197,33 @@ class PortfolioTracker:
         )
         return snapshot
 
+    # |variation quotidienne| au-delà de ce seuil = changement d'ASSIETTE (ex.
+    # IB Gateway on/off ajoute/retire ~1 M$ de paper IBKR), pas du P&L → return
+    # neutralisé à 0 pour ne pas empoisonner Sharpe/drawdown. Aucun portefeuille
+    # diversifié ne fait ±50 % en un jour.
+    BASIS_JUMP_GUARD = 0.50
+
     def _build_snapshot(self, portfolio_value: float, cash: float) -> dict:
         now = datetime.now(timezone.utc).isoformat()
 
-        # P&L par rapport au snapshot précédent
+        # P&L par rapport au snapshot précédent (= la veille, cf. update())
         prev_value = self.snapshots[-1]["portfolio_value"] if self.snapshots else portfolio_value
         daily_return = (portfolio_value - prev_value) / prev_value if prev_value > 0 else 0.0
+        if abs(daily_return) > self.BASIS_JUMP_GUARD:
+            log.warning(f"Saut d'assiette détecté ({daily_return:+.0%} en 1 j — broker "
+                        f"connecté/déconnecté ?) — daily_return neutralisé")
+            daily_return = 0.0
 
-        # Sharpe rolling 30j
+        # Sharpe rolling 30j (sur les rendements quotidiens, sauts d'assiette exclus)
         returns_series = self._returns_series()
         sharpe30 = rolling_sharpe(returns_series, window=30)
 
-        # Max drawdown global
-        values = pd.Series([s["portfolio_value"] for s in self.snapshots] + [portfolio_value])
-        dd     = max_drawdown(values)
+        # Max drawdown global — calculé sur la courbe d'equity RECONSTITUÉE à
+        # partir des rendements filtrés (les valeurs brutes sautent avec
+        # l'assiette : 1,1 M$ ↔ 99 k$ selon que IB Gateway tourne ou non).
+        curve = (1.0 + pd.concat([returns_series, pd.Series([daily_return])],
+                                 ignore_index=True)).cumprod()
+        dd = max_drawdown(curve)
 
         # Répartition par poche
         pocket_data = {}
@@ -231,7 +253,9 @@ class PortfolioTracker:
         if len(self.snapshots) < 2:
             return pd.Series(dtype=float)
         values = [s["portfolio_value"] for s in self.snapshots]
-        return pd.Series(values).pct_change().dropna()
+        rets = pd.Series(values).pct_change().dropna()
+        # Sauts d'assiette (broker on/off) neutralisés — voir BASIS_JUMP_GUARD
+        return rets.mask(rets.abs() > self.BASIS_JUMP_GUARD, 0.0)
 
     # ── Alertes d'allocation ───────────────────────────────────────────────
 

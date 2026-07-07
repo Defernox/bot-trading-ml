@@ -725,6 +725,15 @@ class MLBot:
                 # lecture totalement échouée → repli sur le dernier connu
                 i_cash = float(getattr(self, "_last_ibkr_cash", 0.0))
 
+            # Même lissage pour l'EQUITY : un hoquet de Gateway pendant la
+            # lecture faisait disparaître ~1 M$ de l'assiette du portefeuille
+            # → daily_return/drawdown aberrants dans le tracker. On garde le
+            # dernier equity connu tant que le process vit.
+            if i_read_ok:
+                self._last_ibkr_equity = i_equity
+            else:
+                i_equity = float(getattr(self, "_last_ibkr_equity", 0.0))
+
             # Cash disponible par broker (pour le sizing par broker)
             self._broker_cash = {"alpaca": a_cash, "ibkr": i_cash}
 

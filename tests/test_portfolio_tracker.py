@@ -163,10 +163,39 @@ class TestUpdate:
         snapshot = tracker.update(fake_account(), fake_positions(), prices)
         assert snapshot["portfolio_value"] > 0
 
-    def test_multiple_updates_accumulate(self, tracker):
+    def test_same_day_updates_replace_snapshot(self, tracker):
+        # 1 snapshot PAR JOUR : les updates du même jour remplacent le snapshot
+        # du jour (la dernière valeur gagne) au lieu de s'accumuler toutes les
+        # 5 min. (Corrigé 07/07/2026 — les métriques supposent du quotidien.)
         for val in [10_000, 10_100, 10_050, 10_200]:
             tracker.update(fake_account(val), fake_positions(val))
-        assert len(tracker.snapshots) == 4
+        assert len(tracker.snapshots) == 1
+        assert tracker.snapshots[-1]["portfolio_value"] == 10_200
+
+    def test_new_day_appends_and_daily_return_vs_yesterday(self, tracker):
+        # Un snapshot d'HIER en base → l'update du jour s'AJOUTE et le
+        # daily_return se calcule contre la veille.
+        tracker.snapshots = [{
+            "timestamp": "2020-01-01T21:00:00+00:00",
+            "portfolio_value": 10_000.0, "cash": 1_000.0, "daily_return": 0.0,
+            "sharpe_30d": 0.0, "max_drawdown": 0.0, "pockets": {},
+        }]
+        snap = tracker.update(fake_account(10_200), fake_positions(10_200))
+        assert len(tracker.snapshots) == 2
+        assert abs(snap["daily_return"] - 0.02) < 1e-9
+
+    def test_broker_basis_jump_guarded(self, tracker):
+        # IB Gateway éteint entre hier et aujourd'hui : la valeur passe de
+        # 1,1 M$ à 100 k$. Ce n'est PAS du P&L → daily_return neutralisé et
+        # drawdown non empoisonné (calculé sur les rendements filtrés).
+        tracker.snapshots = [{
+            "timestamp": "2020-01-01T21:00:00+00:00",
+            "portfolio_value": 1_100_000.0, "cash": 0.0, "daily_return": 0.0,
+            "sharpe_30d": 0.0, "max_drawdown": 0.0, "pockets": {},
+        }]
+        snap = tracker.update(fake_account(100_000), fake_positions(100_000))
+        assert snap["daily_return"] == 0.0
+        assert snap["max_drawdown"] > -0.5
 
 
 # ── Tests check_allocation_drift ──────────────────────────────────────────────
@@ -231,7 +260,13 @@ class TestCurrentMetrics:
         assert tracker.current_metrics() == {}
 
     def test_cumulative_return_positive_after_gain(self, tracker):
-        tracker.update(fake_account(10_000), fake_positions(10_000))
+        # Snapshot d'un jour PRÉCÉDENT (2 updates le même jour = 1 seul
+        # snapshot depuis le correctif « 1 snapshot/jour » du 07/07/2026)
+        tracker.snapshots = [{
+            "timestamp": "2020-01-01T21:00:00+00:00",
+            "portfolio_value": 10_000.0, "cash": 1_000.0, "daily_return": 0.0,
+            "sharpe_30d": 0.0, "max_drawdown": 0.0, "pockets": {},
+        }]
         tracker.update(fake_account(11_000), fake_positions(11_000))
         metrics = tracker.current_metrics()
         assert metrics["cumulative_return"] > 0

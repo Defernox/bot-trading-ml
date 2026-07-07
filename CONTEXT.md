@@ -487,6 +487,16 @@ et vendait tout actif hors cible à chaque rééquilibrage (conflit inter-strat�
   matin) — seul le HTML data/portfolio_report.html est encore généré.
 - **discord_bot.py retiré du lanceur** (voir section Process).
 - Ménage : email_alert.py, test_push.py, data/alert_history.json supprimés.
+- **Snapshots portefeuille : 1 PAR JOUR** (avant : 1 par cycle de 5 min → daily_return
+  « +0.00% », Sharpe 30j calculé sur 2h30 de points, graphe « 90 j » couvrant ~30 h).
+  update() remplace le snapshot du jour ; daily_return = vs la veille. Historique migré
+  (backup : data/portfolio_snapshots.json.bak-avant-migration-20260707).
+- **Garde anti « saut d'assiette »** (BASIS_JUMP_GUARD = 50 %) : IB Gateway on/off fait
+  entrer/sortir ~1 M$ de paper IBKR de la valeur totale — ce n'est pas du P&L →
+  daily_return neutralisé, drawdown calculé sur les rendements filtrés. ml_bot lisse
+  aussi l'equity IBKR (_last_ibkr_equity, même pattern que _last_ibkr_cash).
+  ⚠️ Le paper IBKR (~1 M$) écrase le paper Alpaca (~100 k$) dans la valeur combinée —
+  envisager de réduire le cash du paper IBKR (Account Management) pour des stats lisibles.
 
 ## Pièges connus
 - app.py : `ROOT` est une str → `Path(ROOT) / ...`
