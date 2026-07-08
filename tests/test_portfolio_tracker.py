@@ -197,6 +197,54 @@ class TestUpdate:
         assert snap["daily_return"] == 0.0
         assert snap["max_drawdown"] > -0.5
 
+    def test_bridge_ibkr_apparait_pas_de_faux_pnl(self, tracker):
+        # Hier : Alpaca seul (100 k$). Aujourd'hui : IB Gateway connecté
+        # (+1 M$ de paper). Le rendement du jour ne doit refléter QUE la
+        # variation Alpaca (+1 %) — l'IBKR apparu n'est pas du P&L.
+        tracker.snapshots = [{
+            "timestamp": "2020-01-01T21:00:00+00:00",
+            "portfolio_value": 100_000.0, "cash": 0.0, "daily_return": 0.0,
+            "sharpe_30d": 0.0, "max_drawdown": 0.0, "pockets": {},
+            "equity_alpaca": 100_000.0, "equity_ibkr": 0.0,
+        }]
+        acct = fake_account(1_101_000)
+        acct["equity_alpaca"] = 101_000.0
+        acct["equity_ibkr"]   = 1_000_000.0
+        snap = tracker.update(acct, fake_positions(1_101_000))
+        assert abs(snap["daily_return"] - 0.01) < 1e-9
+        assert snap["equity_ibkr"] == 1_000_000.0
+
+    def test_bridge_deux_brokers_presents(self, tracker):
+        # Les deux comptes présents hier ET aujourd'hui → P&L combiné :
+        # (+1 000 + 10 000) / (100 000 + 1 000 000) = +1 %
+        tracker.snapshots = [{
+            "timestamp": "2020-01-01T21:00:00+00:00",
+            "portfolio_value": 1_100_000.0, "cash": 0.0, "daily_return": 0.0,
+            "sharpe_30d": 0.0, "max_drawdown": 0.0, "pockets": {},
+            "equity_alpaca": 100_000.0, "equity_ibkr": 1_000_000.0,
+        }]
+        acct = fake_account(1_112_000)
+        acct["equity_alpaca"] = 101_000.0
+        acct["equity_ibkr"]   = 1_011_000.0
+        snap = tracker.update(acct, fake_positions(1_112_000))
+        expected = (1_000 + 11_000) / 1_100_000
+        assert abs(snap["daily_return"] - expected) < 1e-6   # stocké arrondi à 6 déc.
+
+    def test_bridge_ibkr_disparait_pas_de_faux_krach(self, tracker):
+        # Gateway éteint aujourd'hui : l'IBKR sort de l'assiette → seul le
+        # delta Alpaca compte (ici -2 %), pas un « -91 % ».
+        tracker.snapshots = [{
+            "timestamp": "2020-01-01T21:00:00+00:00",
+            "portfolio_value": 1_100_000.0, "cash": 0.0, "daily_return": 0.0,
+            "sharpe_30d": 0.0, "max_drawdown": 0.0, "pockets": {},
+            "equity_alpaca": 100_000.0, "equity_ibkr": 1_000_000.0,
+        }]
+        acct = fake_account(98_000)
+        acct["equity_alpaca"] = 98_000.0
+        acct["equity_ibkr"]   = 0.0
+        snap = tracker.update(acct, fake_positions(98_000))
+        assert abs(snap["daily_return"] - (-0.02)) < 1e-9
+
 
 # ── Tests check_allocation_drift ──────────────────────────────────────────────
 

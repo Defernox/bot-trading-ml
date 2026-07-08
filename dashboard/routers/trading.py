@@ -51,8 +51,13 @@ def _build_portfolio_metrics() -> dict:
         return {"allocation": {}, "risk": {}, "snapshots": []}
 
     latest = snaps[-1]
-    values  = [s["portfolio_value"] for s in snaps]
-    returns = [(values[i] - values[i-1]) / values[i-1] for i in range(1, len(values))]
+    # Rendements STOCKÉS par le tracker (pontés par broker + garde anti saut
+    # d'assiette). Recalculer sur les valeurs brutes mélangeait P&L et
+    # connexions IB Gateway (±1 M$) → drawdown -91 %, volatilité 6000 %...
+    returns = []
+    for s in snaps[1:]:
+        r = float(s.get("daily_return", 0) or 0)
+        returns.append(0.0 if abs(r) > 0.5 else r)
 
     sharpe = 0.0
     if len(returns) >= 5:
@@ -60,8 +65,10 @@ def _build_portfolio_metrics() -> dict:
         if arr.std() > 0:
             sharpe = float(((arr.mean() - 0.04/252) / arr.std()) * np.sqrt(252))
 
-    peak  = max(values)
-    dd    = (latest["portfolio_value"] - peak) / peak if peak > 0 else 0
+    # Drawdown sur la courbe d'equity RECONSTITUÉE des rendements propres
+    curve = np.cumprod([1.0 + r for r in returns]) if returns else np.array([1.0])
+    peak  = float(curve.max())
+    dd    = (float(curve[-1]) - peak) / peak if peak > 0 else 0.0
     wins     = sum(1 for r in returns if r > 0)
     win_rate = round(wins / len(returns) * 100, 1) if returns else 0.0
     vol = 0.0
@@ -98,7 +105,8 @@ def _build_portfolio_metrics() -> dict:
         },
         "snapshots": [
             {"ts": s["timestamp"][:10], "value": s["portfolio_value"],
-             "daily_return": s.get("daily_return", 0)}
+             "daily_return": s.get("daily_return", 0),
+             "alpaca": s.get("equity_alpaca"), "ibkr": s.get("equity_ibkr")}
             for s in snaps[-90:]
         ],
     }

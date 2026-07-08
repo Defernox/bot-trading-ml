@@ -152,6 +152,9 @@ class PortfolioTracker:
         """
         portfolio_value = float(account.get("portfolio_value", account.get("equity", 0)))
         cash            = float(account.get("cash", 0))
+        # Détail par broker (None si l'appelant ne le fournit pas — legacy)
+        eq_alpaca = account.get("equity_alpaca")
+        eq_ibkr   = account.get("equity_ibkr")
 
         # Réinitialiser les poches
         for p in self.pockets.values():
@@ -184,7 +187,7 @@ class PortfolioTracker:
         today = datetime.now(timezone.utc).date().isoformat()
         if self.snapshots and str(self.snapshots[-1].get("timestamp", ""))[:10] == today:
             self.snapshots.pop()
-        snapshot = self._build_snapshot(portfolio_value, cash)
+        snapshot = self._build_snapshot(portfolio_value, cash, eq_alpaca, eq_ibkr)
         self.snapshots.append(snapshot)
         self._save_snapshots()
         self._export_csv()
@@ -203,16 +206,44 @@ class PortfolioTracker:
     # diversifié ne fait ±50 % en un jour.
     BASIS_JUMP_GUARD = 0.50
 
-    def _build_snapshot(self, portfolio_value: float, cash: float) -> dict:
+    def _bridged_return(self, prev: dict | None, portfolio_value: float,
+                        equity_alpaca: float | None,
+                        equity_ibkr: float | None) -> float:
+        """Rendement quotidien « ponté » par broker : seuls les comptes présents
+        la veille ET aujourd'hui comptent. La connexion/déconnexion d'un broker
+        (IB Gateway on/off = ±1 M$ de paper) ne crée AUCUN P&L."""
+        if not prev:
+            return 0.0
+        if equity_alpaca is not None and prev.get("equity_alpaca") is not None:
+            delta = base = 0.0
+            for cur, old in ((equity_alpaca, prev.get("equity_alpaca")),
+                             (equity_ibkr,   prev.get("equity_ibkr"))):
+                cur, old = float(cur or 0.0), float(old or 0.0)
+                if cur > 0 and old > 0:          # présent des deux côtés
+                    delta += cur - old
+                    base  += old
+            return delta / base if base > 0 else 0.0
+        # Legacy (pas de détail par broker) : total vs total + garde-fou
+        prev_value = float(prev.get("portfolio_value", 0) or 0)
+        if prev_value <= 0:
+            return 0.0
+        r = (portfolio_value - prev_value) / prev_value
+        if abs(r) > self.BASIS_JUMP_GUARD:
+            log.warning(f"Saut d'assiette détecté ({r:+.0%} en 1 j — broker "
+                        f"connecté/déconnecté ?) — daily_return neutralisé")
+            return 0.0
+        return r
+
+    def _build_snapshot(self, portfolio_value: float, cash: float,
+                        equity_alpaca: float | None = None,
+                        equity_ibkr: float | None = None) -> dict:
         now = datetime.now(timezone.utc).isoformat()
 
-        # P&L par rapport au snapshot précédent (= la veille, cf. update())
-        prev_value = self.snapshots[-1]["portfolio_value"] if self.snapshots else portfolio_value
-        daily_return = (portfolio_value - prev_value) / prev_value if prev_value > 0 else 0.0
-        if abs(daily_return) > self.BASIS_JUMP_GUARD:
-            log.warning(f"Saut d'assiette détecté ({daily_return:+.0%} en 1 j — broker "
-                        f"connecté/déconnecté ?) — daily_return neutralisé")
-            daily_return = 0.0
+        # P&L vs le snapshot précédent (= la veille, cf. update()), broker
+        # par broker quand le détail existe
+        prev = self.snapshots[-1] if self.snapshots else None
+        daily_return = self._bridged_return(prev, portfolio_value,
+                                            equity_alpaca, equity_ibkr)
 
         # Sharpe rolling 30j (sur les rendements quotidiens, sauts d'assiette exclus)
         returns_series = self._returns_series()
@@ -246,15 +277,19 @@ class PortfolioTracker:
             "daily_return":    round(daily_return, 6),
             "sharpe_30d":      round(sharpe30, 3),
             "max_drawdown":    round(dd, 4),
+            "equity_alpaca":   round(float(equity_alpaca), 2) if equity_alpaca is not None else None,
+            "equity_ibkr":     round(float(equity_ibkr), 2) if equity_ibkr is not None else None,
             "pockets":         pocket_data,
         }
 
     def _returns_series(self) -> pd.Series:
         if len(self.snapshots) < 2:
             return pd.Series(dtype=float)
-        values = [s["portfolio_value"] for s in self.snapshots]
-        rets = pd.Series(values).pct_change().dropna()
-        # Sauts d'assiette (broker on/off) neutralisés — voir BASIS_JUMP_GUARD
+        # Rendements STOCKÉS (pontés par broker à l'écriture) — recalculer sur
+        # les valeurs brutes mélangeait P&L et connexions/déconnexions broker.
+        rets = pd.Series([float(s.get("daily_return", 0) or 0)
+                          for s in self.snapshots[1:]], dtype=float)
+        # Ceinture-bretelles pour d'éventuelles entrées legacy non pontées
         return rets.mask(rets.abs() > self.BASIS_JUMP_GUARD, 0.0)
 
     # ── Alertes d'allocation ───────────────────────────────────────────────

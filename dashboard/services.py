@@ -15,6 +15,7 @@ import os
 import sys
 import threading as _threading
 import time as _time
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Racine du projet sur le path (idempotent)
@@ -228,11 +229,32 @@ def _build_portfolio_summary() -> dict:
     ibkr_equity = float(ibkr.get("net_liquidation", 0) or 0)
     ibkr_cash   = float(ibkr.get("cash", 0) or 0)
 
+    # P&L du jour IBKR : vs l'equity IBKR du dernier snapshot d'un jour
+    # PRÉCÉDENT (Alpaca fournit last_equity nativement, IBKR non). None si
+    # pas d'historique comparable (Gateway éteint hier → pas de faux P&L).
+    ibkr_pnl, ibkr_prev = None, 0.0
+    if ibkr.get("connected") and ibkr_equity > 0:
+        try:
+            snaps = json.loads(SNAPSHOT_FILE.read_text(encoding="utf-8"))
+            today = datetime.now(timezone.utc).date().isoformat()
+            for s in reversed(snaps):
+                if str(s.get("timestamp", ""))[:10] < today:
+                    ibkr_prev = float(s.get("equity_ibkr") or 0)
+                    break
+            if ibkr_prev > 0:
+                ibkr_pnl = round(ibkr_equity - ibkr_prev, 2)
+        except Exception:
+            pass
+
     total_value = round(alpaca_equity + ibkr_equity, 2)
     total_cash  = round(alpaca_cash + ibkr_cash, 2)
     total_pos   = len(alpaca_positions) + int(ibkr.get("n_positions", 0))
-    pnl_base    = (alpaca_equity - alpaca_pnl) or 1
-    pnl_pct     = round((alpaca_pnl / pnl_base * 100) if pnl_base else 0, 2)
+    # P&L du jour combiné : chaque broker vs SA base de la veille, et le %
+    # sur la somme des bases COMPARABLES (fini le % Alpaca affiché sous une
+    # valeur totale incluant l'IBKR)
+    day_pnl  = round(alpaca_pnl + (ibkr_pnl or 0.0), 2)
+    pnl_base = (alpaca_equity - alpaca_pnl) + (ibkr_prev if ibkr_pnl is not None else 0.0)
+    pnl_pct  = round((day_pnl / pnl_base * 100) if pnl_base else 0, 2)
 
     if not alpaca_ok and not ibkr.get("connected"):
         return {"portfolio_value": None, "cash": None, "open_positions": 0,
@@ -243,8 +265,10 @@ def _build_portfolio_summary() -> dict:
         "portfolio_value": total_value,
         "cash":            total_cash,
         "open_positions":  total_pos,
-        "total_pnl":       alpaca_pnl,
+        "total_pnl":       day_pnl,
         "pnl_pct":         pnl_pct,
+        "pnl_alpaca":      alpaca_pnl,
+        "pnl_ibkr":        ibkr_pnl,
         "positions":       alpaca_positions,
         "ibkr_positions":  ibkr.get("positions", []),
         "brokers": {

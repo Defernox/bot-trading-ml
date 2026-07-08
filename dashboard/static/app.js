@@ -285,7 +285,14 @@ async function loadDashboardStats(preSummary = null, preStats = null) {
     if (pnl != null) {
       pnlEl.textContent = (pnl >= 0 ? '+$' : '-$') + Math.abs(pnl).toLocaleString('fr-FR', { maximumFractionDigits: 0 });
       pnlEl.className = 'kpi-value ' + (pnl >= 0 ? 'up' : 'dn');
-      document.getElementById('kpi-pnl-sub').textContent = pnlPct != null ? (pnl >= 0 ? '+' : '') + pnlPct.toFixed(2) + '%' : '';
+      // % sur la base de la veille des comptes comparables ; détail par
+      // broker quand le P&L IBKR est disponible (Gateway connecté hier aussi)
+      let sub = pnlPct != null ? (pnlPct >= 0 ? '+' : '') + pnlPct.toFixed(2) + '%' : '';
+      if (d.pnl_ibkr != null) {
+        const f = v => (v >= 0 ? '+$' : '-$') + Math.abs(v).toLocaleString('fr-FR', { maximumFractionDigits: 0 });
+        sub += ` · Alpaca ${f(d.pnl_alpaca || 0)} · IBKR ${f(d.pnl_ibkr)}`;
+      }
+      document.getElementById('kpi-pnl-sub').textContent = sub;
     }
     document.getElementById('kpi-positions').textContent = d.open_positions ?? '—';
     const cash = d.cash;

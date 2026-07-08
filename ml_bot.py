@@ -737,12 +737,17 @@ class MLBot:
             # Cash disponible par broker (pour le sizing par broker)
             self._broker_cash = {"alpaca": a_cash, "ibkr": i_cash}
 
-            # Compte combiné : capital total = Alpaca + IBKR
+            # Compte combiné : capital total = Alpaca + IBKR. Le détail PAR
+            # BROKER est transmis au tracker : le P&L quotidien se calcule
+            # broker par broker (un compte qui apparaît/disparaît — Gateway
+            # on/off — ne doit jamais compter comme du P&L).
             account = {
                 "portfolio_value": round(a_equity + i_equity, 2),
                 "equity":          round(a_equity + i_equity, 2),
                 "cash":            round(a_cash + i_cash, 2),
                 "last_equity":     round(a_last + i_equity, 2),
+                "equity_alpaca":   round(a_equity, 2),
+                "equity_ibkr":     round(i_equity, 2),
             }
             return account, positions
         except Exception as e:
