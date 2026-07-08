@@ -322,6 +322,18 @@ async function loadPortfolioMetrics(pre = null) {
       allocHtml += `<div style="margin-bottom:10px"><div style="display:flex;justify-content:space-between;margin-bottom:3px"><span class="txt-mono txt-xs" style="color:var(--text-2)">${allocLabels[k]}</span><span class="txt-mono txt-xs" style="color:${color}">${actual.toFixed(1)}% <span style="color:var(--text-3)">/ ${target}%</span></span></div><div class="alloc-bar"><div class="alloc-fill" style="width:${Math.min(actual,100)}%;background:${color}"></div></div></div>`;
     }
     document.getElementById('allocation-content').innerHTML = allocHtml;
+    // ── P&L par période calendaire (jour / semaine / mois / année) ──
+    const per = d.periods || {};
+    const periodDefs = [['Jour', per.day], ['Semaine', per.week], ['Mois', per.month], ['Année', per.year]];
+    const fmtPnl = v => (v >= 0 ? '+$' : '-$') + Math.abs(v).toLocaleString('fr-FR', { maximumFractionDigits: 0 });
+    const periodHtml = periodDefs.filter(([, p]) => p).map(([lbl, p]) => {
+      const cls = p.pnl >= 0 ? 'num-up' : 'num-dn';
+      return `<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border)">
+        <span class="txt-mono txt-xs txt-2">P&L ${lbl}</span>
+        <span class="txt-mono txt-sm bold ${cls}">${fmtPnl(p.pnl)} <span style="font-weight:400;font-size:10px">(${p.pct >= 0 ? '+' : ''}${p.pct.toFixed(2)}%)</span></span>
+      </div>`;
+    }).join('');
+
     const risk = d.risk || {};
     const metrics = [
       ['Sharpe Ratio', risk.sharpe != null ? risk.sharpe.toFixed(3) : '—', risk.sharpe >= 1 ? 'num-up' : risk.sharpe >= 0 ? '' : 'num-dn'],
@@ -331,9 +343,11 @@ async function loadPortfolioMetrics(pre = null) {
       ['Beta', risk.beta != null ? risk.beta.toFixed(2) : '—', ''],
       ['Volatilité', risk.volatility != null ? risk.volatility.toFixed(2)+'%' : '—', ''],
     ];
-    document.getElementById('risk-metrics-content').innerHTML = metrics.map(([lbl,val,cls]) =>
+    const riskHtml = metrics.map(([lbl,val,cls]) =>
       `<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border)"><span class="txt-mono txt-xs txt-2">${lbl}</span><span class="txt-mono txt-sm bold ${cls}">${val}</span></div>`
     ).join('');
+    const sep = periodHtml ? '<div style="height:8px"></div>' : '';
+    document.getElementById('risk-metrics-content').innerHTML = periodHtml + sep + riskHtml;
   } catch {}
 }
 

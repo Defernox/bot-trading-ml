@@ -59,6 +59,37 @@ def max_drawdown(values: pd.Series) -> float:
     return float(dd.min())
 
 
+def period_pnl(snaps: list[dict], start_iso: str) -> dict:
+    """
+    P&L cumulé ($ et %) sur les snapshots quotidiens datés >= start_iso,
+    en PONT par broker : pour chaque paire de jours consécutifs, seuls les
+    comptes présents des deux côtés comptent (IB Gateway on/off ≠ P&L).
+
+    Le % est le produit des daily_return stockés (déjà pontés/gardés) ;
+    le $ est la somme des deltas par broker. Sert au bloc P&L
+    jour/semaine/mois/année du dashboard.
+    """
+    pnl, factor = 0.0, 1.0
+    for prev, cur in zip(snaps, snaps[1:]):
+        if str(cur.get("timestamp", ""))[:10] < start_iso:
+            continue
+        r = float(cur.get("daily_return", 0) or 0)
+        factor *= 1.0 + (0.0 if abs(r) > 0.5 else r)
+
+        ca, pa = cur.get("equity_alpaca"), prev.get("equity_alpaca")
+        if ca is not None and pa is not None:
+            for c, p in ((ca, pa), (cur.get("equity_ibkr"), prev.get("equity_ibkr"))):
+                c, p = float(c or 0), float(p or 0)
+                if c > 0 and p > 0:
+                    pnl += c - p
+        else:   # legacy sans détail broker : delta total, garde anti-assiette
+            prev_v = float(prev.get("portfolio_value", 0) or 0)
+            cur_v  = float(cur.get("portfolio_value", 0) or 0)
+            if prev_v > 0 and abs(cur_v - prev_v) / prev_v <= 0.5:
+                pnl += cur_v - prev_v
+    return {"pnl": round(pnl, 2), "pct": round((factor - 1.0) * 100, 2)}
+
+
 # ── Pocket (poche du portefeuille) ────────────────────────────────────────────
 
 class Pocket:

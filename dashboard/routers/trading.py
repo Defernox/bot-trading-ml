@@ -9,6 +9,7 @@ boucle uvicorn mono-thread, et la page Ordres (qui poll orders+account toutes le
 
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 from fastapi import APIRouter, Request
@@ -75,6 +76,17 @@ def _build_portfolio_metrics() -> dict:
     if len(returns) >= 5:
         vol = round(float(np.std(returns[-30:]) * np.sqrt(252) * 100), 2)
 
+    # P&L par période CALENDAIRE (depuis lundi / le 1er du mois / le 1er janvier),
+    # cumul des ponts par broker — voir period_pnl dans ml/portfolio_tracker.
+    from ml.portfolio_tracker import period_pnl
+    today = datetime.now(timezone.utc).date()
+    periods = {
+        "day":   period_pnl(snaps, today.isoformat()),
+        "week":  period_pnl(snaps, (today - timedelta(days=today.weekday())).isoformat()),
+        "month": period_pnl(snaps, today.replace(day=1).isoformat()),
+        "year":  period_pnl(snaps, today.replace(month=1, day=1).isoformat()),
+    }
+
     pockets = latest.get("pockets", {})
     portfolio_value = latest["portfolio_value"] or 1
 
@@ -95,6 +107,7 @@ def _build_portfolio_metrics() -> dict:
     }
     return {
         "allocation": allocation,
+        "periods": periods,
         "risk": {
             "sharpe":       round(sharpe, 3),
             "max_drawdown": round(dd * 100, 2),
