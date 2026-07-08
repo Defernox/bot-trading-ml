@@ -90,6 +90,30 @@ def period_pnl(snaps: list[dict], start_iso: str) -> dict:
     return {"pnl": round(pnl, 2), "pct": round((factor - 1.0) * 100, 2)}
 
 
+def benchmark_period_pct(dates: list[str], closes: list[float],
+                         start_iso: str) -> float | None:
+    """
+    Variation % d'un benchmark (ex. SPY) depuis la dernière clôture AVANT
+    start_iso jusqu'à la dernière clôture connue — même convention que
+    period_pnl (le « jour » compare à la clôture de la veille).
+    `dates` : ISO croissantes alignées sur `closes`. None si données inexploitables.
+    """
+    if not dates or len(dates) != len(closes):
+        return None
+    ref = None
+    for d, c in zip(dates, closes):
+        if str(d) < start_iso:
+            ref = c
+        else:
+            break
+    if ref is None:                    # période plus ancienne que l'historique
+        ref = closes[0]
+    last = closes[-1]
+    if not ref or ref <= 0:
+        return None
+    return round((float(last) / float(ref) - 1.0) * 100, 2)
+
+
 # ── Pocket (poche du portefeuille) ────────────────────────────────────────────
 
 class Pocket:

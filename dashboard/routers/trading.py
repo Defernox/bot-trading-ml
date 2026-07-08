@@ -9,7 +9,7 @@ boucle uvicorn mono-thread, et la page Ordres (qui poll orders+account toutes le
 
 import asyncio
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
 from fastapi import APIRouter, Request
@@ -20,6 +20,27 @@ import yfinance as yf
 from services import SNAPSHOT_FILE, _build_portfolio_summary, _cached_swr
 
 router = APIRouter(tags=["trading"])
+
+# ── Benchmark SPY (clôtures 1 an, cache 10 min — le producteur SWR tourne
+#    toutes les 30 s, inutile de re-télécharger l'historique à chaque fois) ──
+_SPY_BENCH_TTL = 600.0
+_spy_bench: dict = {"t": 0.0, "data": None}
+
+
+def _spy_history() -> tuple[list[str], list[float]] | None:
+    """(dates ISO, clôtures) SPY sur 1 an — cache 10 min, stale si yfinance échoue."""
+    import time as _t
+    now = _t.monotonic()
+    if _spy_bench["data"] is not None and now - _spy_bench["t"] < _SPY_BENCH_TTL:
+        return _spy_bench["data"]
+    try:
+        closes = yf.Ticker("SPY").history(period="1y", interval="1d")["Close"].dropna()
+        data = ([d.date().isoformat() for d in closes.index],
+                [float(v) for v in closes.values])
+        _spy_bench.update(t=now, data=data)
+        return data
+    except Exception:
+        return _spy_bench["data"]      # dernière valeur connue, sinon None
 
 
 # ── Producteurs SYNCHRONES (exécutés hors boucle via _cached_swr) ────────────
@@ -77,15 +98,34 @@ def _build_portfolio_metrics() -> dict:
         vol = round(float(np.std(returns[-30:]) * np.sqrt(252) * 100), 2)
 
     # P&L par période CALENDAIRE (depuis lundi / le 1er du mois / le 1er janvier),
-    # cumul des ponts par broker — voir period_pnl dans ml/portfolio_tracker.
-    from ml.portfolio_tracker import period_pnl
+    # cumul des ponts par broker + benchmark SPY et alpha sur la même fenêtre.
+    from ml.portfolio_tracker import benchmark_period_pct, period_pnl
     today = datetime.now(timezone.utc).date()
-    periods = {
-        "day":   period_pnl(snaps, today.isoformat()),
-        "week":  period_pnl(snaps, (today - timedelta(days=today.weekday())).isoformat()),
-        "month": period_pnl(snaps, today.replace(day=1).isoformat()),
-        "year":  period_pnl(snaps, today.replace(month=1, day=1).isoformat()),
-    }
+    spy = _spy_history()
+    periods = {}
+    for name, start in (
+        ("day",   today.isoformat()),
+        ("week",  (today - timedelta(days=today.weekday())).isoformat()),
+        ("month", today.replace(day=1).isoformat()),
+        ("year",  today.replace(month=1, day=1).isoformat()),
+    ):
+        p = period_pnl(snaps, start)
+        if spy:
+            # Périmètre ÉGAL : si l'historique du bot est plus court que la
+            # période (ex. « Année » mais suivi démarré en juillet), le SPY est
+            # mesuré depuis la 1re journée suivie — sinon l'alpha compare
+            # 6 jours de bot à 6 mois de SPY.
+            first_day = str(snaps[0].get("timestamp", ""))[:10]
+            if start <= first_day:
+                bench_start = (date.fromisoformat(first_day)
+                               + timedelta(days=1)).isoformat()
+            else:
+                bench_start = start
+            spy_pct = benchmark_period_pct(spy[0], spy[1], bench_start)
+            if spy_pct is not None:
+                p["spy_pct"] = spy_pct
+                p["alpha"]   = round(p["pct"] - spy_pct, 2)
+        periods[name] = p
 
     pockets = latest.get("pockets", {})
     portfolio_value = latest["portfolio_value"] or 1

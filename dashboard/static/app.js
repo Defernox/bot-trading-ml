@@ -328,9 +328,18 @@ async function loadPortfolioMetrics(pre = null) {
     const fmtPnl = v => (v >= 0 ? '+$' : '-$') + Math.abs(v).toLocaleString('fr-FR', { maximumFractionDigits: 0 });
     const periodHtml = periodDefs.filter(([, p]) => p).map(([lbl, p]) => {
       const cls = p.pnl >= 0 ? 'num-up' : 'num-dn';
-      return `<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border)">
+      // Benchmark : SPY sur la même fenêtre calendaire + alpha (bot − SPY)
+      let bench = '';
+      if (p.spy_pct != null) {
+        const aCls = p.alpha >= 0 ? 'num-up' : 'num-dn';
+        bench = `<span class="txt-mono" style="font-size:9px;color:var(--text-3)">SPY ${p.spy_pct >= 0 ? '+' : ''}${p.spy_pct.toFixed(2)}%</span>
+          <span class="txt-mono txt-xs bold ${aCls}" title="Alpha : bot − SPY (points de %)">α ${p.alpha >= 0 ? '+' : ''}${p.alpha.toFixed(2)}</span>`;
+      }
+      return `<div style="display:flex;justify-content:space-between;align-items:baseline;padding:5px 0;border-bottom:1px solid var(--border)">
         <span class="txt-mono txt-xs txt-2">P&L ${lbl}</span>
-        <span class="txt-mono txt-sm bold ${cls}">${fmtPnl(p.pnl)} <span style="font-weight:400;font-size:10px">(${p.pct >= 0 ? '+' : ''}${p.pct.toFixed(2)}%)</span></span>
+        <span style="display:flex;gap:10px;align-items:baseline">${bench}
+          <span class="txt-mono txt-sm bold ${cls}">${fmtPnl(p.pnl)} <span style="font-weight:400;font-size:10px">(${p.pct >= 0 ? '+' : ''}${p.pct.toFixed(2)}%)</span></span>
+        </span>
       </div>`;
     }).join('');
 

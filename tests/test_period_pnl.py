@@ -1,6 +1,6 @@
-"""Tests de period_pnl — P&L cumulé par période (pont par broker)."""
+"""Tests de period_pnl / benchmark_period_pct — P&L et benchmark par période."""
 
-from ml.portfolio_tracker import period_pnl
+from ml.portfolio_tracker import benchmark_period_pct, period_pnl
 
 
 def _snap(day: str, alpaca: float, ibkr: float, ret: float) -> dict:
@@ -52,3 +52,27 @@ class TestPeriodPnl:
         out = period_pnl(snaps, "2026-07-01")
         assert out["pnl"] == 1_000.0             # le saut ×11 est exclu
         assert abs(out["pct"] - 1.0) < 0.01
+
+
+class TestBenchmarkPeriodPct:
+    DATES  = ["2026-07-01", "2026-07-02", "2026-07-03", "2026-07-06", "2026-07-07"]
+    CLOSES = [600.0, 606.0, 603.0, 609.0, 612.0]
+
+    def test_depuis_une_date_en_cours(self):
+        # Réf = dernière clôture AVANT le 06 (= 603 le 03) → 612/603 − 1
+        pct = benchmark_period_pct(self.DATES, self.CLOSES, "2026-07-06")
+        assert abs(pct - round((612 / 603 - 1) * 100, 2)) < 0.01
+
+    def test_periode_plus_vieille_que_lhistorique(self):
+        # start avant la 1re clôture → réf = 1re clôture disponible
+        pct = benchmark_period_pct(self.DATES, self.CLOSES, "2026-01-01")
+        assert abs(pct - round((612 / 600 - 1) * 100, 2)) < 0.01
+
+    def test_week_end_sans_seance_depuis_le_start(self):
+        # start un samedi, aucune clôture depuis → réf = dernière clôture → 0 %
+        pct = benchmark_period_pct(self.DATES, self.CLOSES, "2026-07-08")
+        assert pct == 0.0
+
+    def test_donnees_invalides(self):
+        assert benchmark_period_pct([], [], "2026-07-01") is None
+        assert benchmark_period_pct(["2026-07-01"], [], "2026-07-01") is None
