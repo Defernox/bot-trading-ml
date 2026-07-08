@@ -68,6 +68,26 @@ parser.add_argument("--ml-dry-run",  action="store_true", help="Bot ML en simula
 parser.add_argument("--ml-retrain",  action="store_true", help="Forcer le ré-entraînement des modèles ML au démarrage")
 args = parser.parse_args()
 
+# ── Démarrage auto d'IB Gateway (via IBC) — fire-and-forget ───────────────────
+# Si le port 4002 est fermé et qu'IBC est configuré (C:\IBC, identifiants dans
+# config.ini), tools/start_ibkr.ps1 lance le Gateway et se logge tout seul.
+# Le stack ne dépend PAS du résultat : sans IBC/Gateway, le bot tourne en
+# Alpaca seul comme avant. Sortie du script → logs/ibkr_autostart.log.
+_IBKR_SCRIPT = os.path.join(BASE, "tools", "start_ibkr.ps1")
+if os.path.exists(_IBKR_SCRIPT):
+    try:
+        os.makedirs(os.path.join(BASE, "logs"), exist_ok=True)
+        _ibkr_log = open(os.path.join(BASE, "logs", "ibkr_autostart.log"), "ab")
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", _IBKR_SCRIPT],
+            stdout=_ibkr_log, stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        print("  🔌 IB Gateway : vérification/démarrage auto en arrière-plan")
+    except Exception:
+        log.warning("Démarrage auto IB Gateway impossible", exc_info=True)
+
 # ── Processus à lancer ─────────────────────────────────────────────────────────
 PROCESSES = [
     ("Agent surveillance", [PY, os.path.join(BASE, "main.py")]),
