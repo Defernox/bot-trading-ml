@@ -6,7 +6,26 @@ qu'un test 'test_a*' importait un module racine)."""
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).parent.parent
 for p in (str(ROOT), str(ROOT / "tools")):
     if p not in sys.path:
         sys.path.insert(0, p)
+
+
+@pytest.fixture(autouse=True)
+def _isole_fichiers_etat(tmp_path, monkeypatch):
+    """Aucun test ne doit écrire les VRAIS fichiers d'état du bot.
+
+    Incident du 08/07/2026 : test_market_regime mockait place_simple_order
+    mais PAS log_trade → chaque run de pytest injectait ~10 faux ordres
+    « DCA passif » (order_id='ok') dans le vrai trade_log.json. Les 100
+    entrées du journal (dashboard, bilans) étaient de la pollution de tests.
+    Ici on redirige les chemins d'état vers tmp_path pour TOUS les tests —
+    un oubli de mock ne peut plus toucher les données réelles."""
+    import trading_engine
+    monkeypatch.setattr(trading_engine, "TRADE_LOG_FILE",
+                        str(tmp_path / "trade_log.json"))
+    monkeypatch.setattr(trading_engine, "AUTO_TRADE_FILE",
+                        str(tmp_path / "auto_trade.json"))

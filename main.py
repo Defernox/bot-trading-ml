@@ -377,6 +377,13 @@ def main():
         except Exception:
             log.exception("Résumé journalier en échec")
 
+        # ── Bilan mensuel (1×/mois au premier passage du nouveau mois) ─────
+        try:
+            import monthly_report
+            monthly_report.maybe_send()
+        except Exception:
+            log.exception("Bilan mensuel en échec")
+
         # ── Surveillance taille des fichiers d'état (anti-emballement) ──────
         try:
             _check_state_files()

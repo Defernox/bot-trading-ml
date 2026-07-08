@@ -200,6 +200,11 @@ notify:
     enabled: true
     after_close_minutes: 10     # envoi ~16h10 ET, le temps que tout se fige
 
+  # Bilan mensuel (envoyé au premier passage du bot dans un nouveau mois :
+  # P&L du mois vs SPY, meilleure/pire journée, activité, calibration ML)
+  monthly_report:
+    enabled: true
+
   # Seuils d'alerte SYSTÈME (fichiers d'état emballés → détection précoce)
   state_file_max_mb: 50         # un JSON d'état au-delà = anomalie → alerte
 

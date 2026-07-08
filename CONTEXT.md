@@ -497,6 +497,17 @@ et vendait tout actif hors cible à chaque rééquilibrage (conflit inter-strat�
   aussi l'equity IBKR (_last_ibkr_equity, même pattern que _last_ibkr_cash).
   ⚠️ Le paper IBKR (~1 M$) écrase le paper Alpaca (~100 k$) dans la valeur combinée —
   envisager de réduire le cash du paper IBKR (Account Management) pour des stats lisibles.
+- **Bilan mensuel** (monthly_report.py, appelé par main.py) : au premier passage d'un
+  nouveau mois, récap Discord du mois écoulé (P&L ponté vs SPY + alpha, meilleure/pire
+  journée, activité par stratégie, calibration ML, risque). Tampon data/last_monthly.txt.
+  Test : `python monthly_report.py --month YYYY-MM --print`.
+- **PIÈGE tests → données réelles (incident 08/07)** : test_market_regime mockait le
+  broker mais pas log_trade → chaque pytest injectait ~10 faux ordres « DCA passif »
+  (order_id='ok') dans le VRAI trade_log.json ; les 100 entrées du journal étaient de
+  la pollution. Purgé (backup trade_log.json.bak-pollution-tests) + conftest.py :
+  fixture AUTOUSE qui redirige TRADE_LOG_FILE/AUTO_TRADE_FILE vers tmp_path pour tous
+  les tests. Règle : tout nouveau chemin d'état écrit par le bot doit être ajouté à
+  cette fixture.
 
 ## Pièges connus
 - app.py : `ROOT` est une str → `Path(ROOT) / ...`
