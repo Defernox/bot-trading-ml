@@ -58,6 +58,22 @@ async def get_ml_signals(limit: int = 100, dedupe: bool = True):
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
+def _build_calibration() -> dict:
+    """Résumé de calibration depuis le store (AUCUN appel réseau — l'évaluation
+    yfinance tourne 1×/jour dans main.py, ici on ne fait que lire)."""
+    from ml.calibration import summary
+    return summary()
+
+
+@router.get("/api/ml/calibration")
+async def get_ml_calibration():
+    """Calibration des signaux ML : prob annoncée vs réussite réelle à J+5."""
+    try:
+        return await _cached_swr("ml_calibration", 60.0, _build_calibration)
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
 @router.post("/api/chat")
 async def chat(request: Request):
     body    = await request.json()

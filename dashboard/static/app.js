@@ -498,6 +498,38 @@ async function loadML() {
     document.getElementById('ml-signals-sub').textContent = `${c.us||0} US · ${(c.eu||0)+(c.forex||0)} IBKR`;
     renderMLSignals();
   } catch {}
+  loadCalibration();
+}
+
+async function loadCalibration() {
+  // Calibration : les prob annoncées par le modèle tiennent-elles leurs promesses ?
+  try {
+    const d = await fetch('/api/ml/calibration').then(r => r.json());
+    const sum = document.getElementById('calib-summary');
+    if (sum) sum.textContent = `${d.n_evaluated||0} évalués · ${d.n_pending||0} en attente`;
+    const el = document.getElementById('calib-content');
+    if (!d.n_evaluated) {
+      el.innerHTML = '<div class="empty-state">Pas encore de signaux évalués (il faut ~7 jours de recul)</div>';
+      return;
+    }
+    const rows = (d.buckets || []).filter(b => b.n > 0).map(b => {
+      const hr = b.hit_rate != null ? (b.hit_rate * 100) : 0;
+      const cls = hr >= 50 ? 'num-up' : 'num-dn';
+      return `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:5px 0;border-bottom:1px solid var(--border)">
+        <span class="txt-mono txt-xs txt-2" style="width:70px">prob ${b.range}</span>
+        <span class="txt-mono txt-xs" style="color:var(--text-3);width:80px">${b.n} signal${b.n>1?'aux':''}</span>
+        <span class="ml-prob" style="flex:1"><span class="ml-prob-bar"><span class="ml-prob-fill" style="width:${Math.min(100,hr)}%;background:${hr>=50?'var(--green)':'var(--red)'}"></span></span></span>
+        <span class="txt-mono txt-sm bold ${cls}" style="width:90px;text-align:right">${hr.toFixed(0)}% gagnants</span>
+        <span class="txt-mono txt-xs ${b.avg_ret>=0?'num-up':'num-dn'}" style="width:80px;text-align:right">${b.avg_ret>=0?'+':''}${(b.avg_ret*100).toFixed(2)}% moy</span>
+      </div>`;
+    }).join('');
+    const gap = d.avg_prob != null && d.hit_rate != null ? (d.hit_rate - d.avg_prob) * 100 : null;
+    const global_ = `<div style="display:flex;justify-content:space-between;padding:6px 0;font-family:var(--mono);font-size:10px;color:var(--text-3)">
+      <span>Global : prob moyenne ${(d.avg_prob*100).toFixed(0)}% → ${(d.hit_rate*100).toFixed(0)}% réellement gagnants${gap!=null?` (écart ${gap>=0?'+':''}${gap.toFixed(0)} pt)`:''}</span>
+      <span>rendement moyen ${d.avg_ret>=0?'+':''}${(d.avg_ret*100).toFixed(2)}%</span>
+    </div>`;
+    el.innerHTML = rows + global_;
+  } catch {}
 }
 
 function switchMLTab(mkt, el) {

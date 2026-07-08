@@ -50,6 +50,7 @@ PASS_PAUSE_SEC = _fast_min * 60 if _fast_min > 0 else 2
 
 last_slow_check: datetime | None = None
 last_whale_scan_date: str | None = None   # scan 13F : 1×/jour (données trimestrielles)
+last_calib_date: str | None = None        # calibration signaux ML : 1×/jour
 
 # ── Surveillance taille des fichiers d'état (anti-emballement) ───────────────
 import os as _os
@@ -110,6 +111,18 @@ def _run_whale_scan_bg() -> None:
         print(f"  🐋 Whales : {res['updated']} dépôt(s) mis à jour, {res['alerts']} alerte(s)")
     except Exception:
         log.exception("Scan whales 13F en échec")
+
+
+def _run_ml_calibration_bg() -> None:
+    """Calibration des signaux ML (prob vs réalisé J+5) — 1×/jour, en fond."""
+    try:
+        from ml.calibration import run_update
+        s = run_update(quiet=True)
+        if s.get("n_evaluated"):
+            print(f"  🎯 Calibration ML : {s['n_evaluated']} signal(aux) évalué(s) — "
+                  f"réussite {s['hit_rate']:.0%} (prob moyenne {s['avg_prob']:.0%})")
+    except Exception:
+        log.exception("Calibration ML en échec")
 
 
 # ── Vérification temps réel (chaque passage) ─────────────────
@@ -294,7 +307,7 @@ def run_slow_checks() -> list[dict]:
 # ── Boucle principale ─────────────────────────────────────────
 
 def main():
-    global last_slow_check, last_whale_scan_date
+    global last_slow_check, last_whale_scan_date, last_calib_date
 
     print("=" * 60)
     print("  Agent Marché Boursier v3 — Mode continu")
@@ -376,6 +389,12 @@ def main():
             last_whale_scan_date = today_str   # marqué avant pour éviter les re-essais en boucle
             threading.Thread(target=_run_whale_scan_bg, daemon=True,
                              name="whale-scan").start()
+
+        # ── Calibration signaux ML (prob vs réalisé J+5) : 1×/jour, en fond ─
+        if last_calib_date != today_str:
+            last_calib_date = today_str
+            threading.Thread(target=_run_ml_calibration_bg, daemon=True,
+                             name="ml-calibration").start()
 
         # ── Trading automatique ───────────────────────────────
         if all_alerts and is_auto_trade_enabled():

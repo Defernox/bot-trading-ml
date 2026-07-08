@@ -282,11 +282,23 @@
     <button class="seg-tab"        data-mkt="forex" onclick="switchMLTab('forex',this)">Forex · IBKR <span class="seg-cnt" id="ml-cnt-forex">0</span></button>
   </div>
 
-  <div class="card-t">
+  <div class="card-t mb-10">
     <div class="ml-sig-row ml-sig-head">
       <span>TICKER</span><span>BROKER</span><span>SENS</span><span>PROBABILITÉ</span><span>KELLY</span><span>NOTIONNEL</span><span>STATUT</span><span>HEURE</span>
     </div>
     <div id="ml-signals-list"><div class="empty-state">Chargement des signaux ML…</div></div>
+  </div>
+
+  <div class="card-t">
+    <div class="card-header-t">
+      <span class="card-label cyan">Calibration du modèle — prob annoncée vs réalité (à 5 j de bourse)</span>
+      <span class="txt-mono txt-xs txt-muted" id="calib-summary">—</span>
+    </div>
+    <div style="font-family:var(--mono);font-size:10px;color:var(--text-3);margin-bottom:8px">
+      Un signal est « gagnant » si le titre fait &gt; +1 % dans les 5 séances suivantes (la promesse exacte du modèle).
+      Si les tranches hautes ne gagnent pas plus souvent que les basses, les probabilités ne veulent rien dire.
+    </div>
+    <div id="calib-content"><div class="empty-state">Pas encore de signaux évalués (il faut ~7 jours de recul)</div></div>
   </div>
 </div>
 
