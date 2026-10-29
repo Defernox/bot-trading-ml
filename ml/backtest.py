@@ -24,11 +24,17 @@ ANTI-LOOK-AHEAD (les protections qui rendent un backtest honnête) :
 LIMITES ASSUMÉES (documentées, pas cachées) :
   - `build_feature_matrix` remplit les NaN résiduels par la médiane de
     l'historique fourni (résidus épars après warmup → impact négligeable).
-  - Macro FRED en dernière révision (pas de vintages ALFRED) — exactement la même
-    donnée que le live.
-  - Biais du survivant : univers figé (watchlist actuelle).
-  - Sortie = bracket stop/TP + `max_hold_days` (le live n'a pas de time-stop dur ;
-    on borne la détention pour le backtest — paramètre explicite).
+  - Macro : VIX / dollar = cotations Yahoo, taux FRED décalés de leur délai de
+    publication (DataPipeline.fetch_macro_features, même chargeur que le live) ;
+    FRED en dernière révision (pas de vintages ALFRED).
+  - Biais du survivant : univers figé (univers du bot).
+  - Titres européens : prix en EUR non convertis → univers par défaut = partie US
+    de l'univers du bot (le rejeu du mémoire, lui, convertit au cours EUR/USD).
+
+RÈGLES DE STRATÉGIE : toutes viennent de ml/strategy.py + section `strategy:` de
+config.yaml — exactement celles du bot live (seuil + bonus de régime, taille sur
+le capital × régime, contrôle de risque/corrélation, sortie stop/objectif/20 j,
+coupe-circuit). Avant le 28/10/2026 le backtest avait ses propres constantes.
 
 Usage :
     python -m ml.backtest                       # univers US par défaut, full history
@@ -42,27 +48,25 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 log = logging.getLogger("ml.backtest")
 
-# ── Paramètres (alignés sur ml_bot / momentum pour la comparabilité) ──────────
+# ── Paramètres ─────────────────────────────────────────────────────────────────
+# Spécifiques à la SIMULATION (le live a ses vrais frais/glissements) :
 INITIAL_CAPITAL  = 100_000.0
 FEE_PCT          = 0.001      # frais par ordre (idem momentum)
 SLIP_PCT         = 0.0005     # slippage (achat plus haut, vente plus bas)
-MIN_PROB         = 0.60       # seuil d'action de base (ml_bot.MIN_PROB)
-MODEL_SIGNAL_THR = 0.65       # seuil interne du modèle (MLModel.signal_threshold)
-MIN_CASH_RESERVE = 0.10       # garder ≥ 10 % de cash (ml_bot)
-MAX_ORDERS_DAY   = 3          # anti-burst (ml_bot.MAX_ORDERS_PER_CYCLE)
-MAX_POSITIONS    = 12
-MAX_HOLD_DAYS    = 20         # borne de détention (le live n'a pas de time-stop)
-FORWARD_DAYS     = 5          # horizon de la cible
-TARGET_THRESHOLD = 0.01       # rendement cible (+1 % à 5 j)
+CORR_WINDOW      = 120        # séances pour le contrôle de corrélation (= live)
+# Version des features : entre dans la clé du cache des probas OOS (un changement
+# de features invalide les probas déjà calculées).
+FEATURES_VERSION = "pit1"     # pit1 = macro point-in-time (28/10/2026)
 
-# Régime VIX (mêmes seuils que ml/market_regime) : (bonus_proba, multiplicateur_taille)
-VIX_NORMAL = 21.0
-VIX_CRISIS = 28.0
+# Règles de STRATÉGIE : source unique partagée avec le live.
+from ml import strategy as strat  # noqa: E402
+
+PARAMS = strat.load_params()
+MAX_HOLD_DAYS = PARAMS.max_hold_days      # rétro-compat CLI
 
 
 @dataclass
@@ -86,15 +90,35 @@ class _Position:
     take:        float
 
 
-def _regime(vix: float) -> tuple[bool, float, float]:
-    """(entrées_autorisées, bonus_proba, mult_taille) depuis le VIX du jour."""
-    if vix is None or np.isnan(vix):
-        return True, 0.0, 1.0
-    if vix >= VIX_CRISIS:
-        return False, 0.0, 0.0           # CRISE : aucune nouvelle entrée
-    if vix >= VIX_NORMAL:
-        return True, 0.05, 0.6           # STRESS : seuil +5 pts, tailles ×0.6
-    return True, 0.0, 1.0                # NORMAL
+def _regime(vix: float, params: "strat.StrategyParams | None" = None) -> tuple[bool, float, float]:
+    """(entrées_autorisées, bonus_proba, mult_taille) depuis le VIX du jour —
+    classement VIX seul (l'historique du filtre de tendance n'est pas rejoué)."""
+    p = params or PARAMS
+    r = strat.regime_rules(strat.regime_from_vix(vix, p), p)
+    return r["allow_new"], r["prob_bonus"], r["size_mult"]
+
+
+def _trend_regime_series(dp) -> "pd.Series | None":
+    """Régime ml_bot (normal/stress/crise) jour par jour, calculé comme en live :
+    momentum.regime (clôture/SMA50/SMA200 du S&P 500 + VIX + hystérésis), mappé
+    par ml.market_regime._TREND_MAP. Index = dates des barres (UTC)."""
+    try:
+        from ml.data_pipeline import load_config
+        if not (load_config().get("regime") or {}).get("use_trend_filter", True):
+            return None
+        from ml.market_regime import _TREND_MAP
+        from momentum.cfg import load_config as mom_cfg
+        from momentum.regime import compute_regime_series
+        cfg = mom_cfg()
+        idx = dp.fetch_ohlcv(cfg.get("regime", {}).get("index_symbol", "^GSPC"), period="max")
+        vix = dp.fetch_ohlcv(cfg.get("regime", {}).get("vix_symbol", "^VIX"), period="max")
+        if idx.empty or vix.empty:
+            return None
+        series = compute_regime_series(idx["close"], vix["close"], cfg)["regime"]
+        return series.map(_TREND_MAP).dropna()
+    except Exception as e:
+        log.warning(f"Régime tendance indisponible ({e}) → VIX seul")
+        return None
 
 
 # ── Prédictions hors-échantillon (walk-forward) ───────────────────────────────
@@ -107,13 +131,13 @@ def oos_probabilities(X: pd.DataFrame, y: pd.Series, *, folds: int = 60,
 
     test_window = 63
     val = WalkForwardValidator(train_window=train_window, test_window=test_window,
-                               step=test_window, gap=FORWARD_DAYS, n_folds=folds)
+                               step=test_window, gap=PARAMS.forward_days, n_folds=folds)
     proba = pd.Series(index=X.index, dtype=float)
     for train_idx, test_idx in val.split(X, y):
         ytr = y.iloc[train_idx]
         if ytr.nunique() < 2:            # un seul label → modèle inutile
             continue
-        model = MLModel(model_type="xgb", signal_threshold=MODEL_SIGNAL_THR)
+        model = MLModel(model_type="xgb")
         model.train(X.iloc[train_idx], ytr)
         _, probas = model.predict(X.iloc[test_idx])
         proba.iloc[test_idx] = probas    # fenêtres contiguës → pas d'écrasement
@@ -128,7 +152,7 @@ def _cached_oos(ticker: str, X: pd.DataFrame, y: pd.Series, folds: int,
     """Probas OOS mises en cache (parquet) — clé = ticker + historique + folds.
     Évite de ré-entraîner des centaines de modèles à chaque itération de la
     simulation (kill-switch, coûts…). `refresh=True` force le recalcul."""
-    key = f"oos_{ticker}_{history_start}_{folds}".replace("^", "").replace("=", "")
+    key = f"oos_{ticker}_{history_start}_{folds}_{FEATURES_VERSION}".replace("^", "").replace("=", "")
     path = _CACHE_DIR / f"{key}.parquet"
     if not refresh and path.exists():
         log.info(f"  cache OOS {ticker}")
@@ -144,15 +168,30 @@ def _cached_oos(ticker: str, X: pd.DataFrame, y: pd.Series, folds: int,
 
 def run_backtest(tickers: list[str], *, start: str | None = None,
                  end: str | None = None, folds: int = 200,
-                 max_hold: int = MAX_HOLD_DAYS,
+                 max_hold: int | None = None,
                  history_start: str = "2010-01-01",
-                 dd_kill: float = 0.15, cost_mult: float = 1.0,
-                 refresh: bool = False):
-    """Backtest complet de la stratégie ML. Retourne un momentum BacktestResult."""
+                 dd_kill: float | None = None, cost_mult: float = 1.0,
+                 refresh: bool = False,
+                 params: "strat.StrategyParams | None" = None):
+    """Backtest complet de la stratégie ML. Retourne un momentum BacktestResult.
+
+    Les règles viennent de `params` (défaut : config.yaml, section strategy) ;
+    max_hold / dd_kill, s'ils sont fournis, surchargent les paramètres (CLI)."""
+    import dataclasses
+
     from ml.data_pipeline import DataPipeline
     from ml.feature_engineering import FeatureEngineer
-    from ml.risk_manager import RiskManager
+    from ml.risk_manager import RiskManager, RiskState
     from momentum.backtester import BacktestResult
+
+    p = params or PARAMS
+    overrides = {}
+    if max_hold is not None:
+        overrides["max_hold_days"] = int(max_hold)
+    if dd_kill is not None:
+        overrides["max_drawdown_stop"] = float(dd_kill)
+    if overrides:
+        p = dataclasses.replace(p, **overrides)
 
     dp = DataPipeline()
     fe = FeatureEngineer()
@@ -170,7 +209,7 @@ def run_backtest(tickers: list[str], *, start: str | None = None,
                 hs = hs.tz_localize(df.index.tz)
             prices[t] = df[df.index >= hs]
     try:
-        macro = dp.fetch_macro(start_date="2008-01-01")
+        macro = dp.fetch_macro_features(start_date="2008-01-01")
         if macro is not None and macro.empty:
             macro = None
     except Exception as e:
@@ -185,6 +224,9 @@ def run_backtest(tickers: list[str], *, start: str | None = None,
         vix_series = vix_df["close"].sort_index() if not vix_df.empty else None
     except Exception:
         vix_series = None
+    # Régime du LIVE (tendance S&P 500 + VIX, momentum.regime) rejoué jour par jour ;
+    # repli sur le VIX seul si désactivé (regime.use_trend_filter: false) ou indisponible.
+    trend_regime = _trend_regime_series(dp)
 
     fee, slip = FEE_PCT * cost_mult, SLIP_PCT * cost_mult
 
@@ -193,8 +235,8 @@ def run_backtest(tickers: list[str], *, start: str | None = None,
     signals: dict[str, pd.Series] = {}
     for t, df in prices.items():
         try:
-            X, y = fe.build_feature_matrix(df, macro, forward_days=FORWARD_DAYS,
-                                           threshold=TARGET_THRESHOLD)
+            X, y = fe.build_feature_matrix(df, macro, forward_days=p.forward_days,
+                                           threshold=p.target_threshold, ticker=t)
             if len(X) < 600:
                 continue
             signals[t] = _cached_oos(t, X, y, folds, history_start, refresh)
@@ -202,6 +244,9 @@ def run_backtest(tickers: list[str], *, start: str | None = None,
             log.warning(f"  {t} ignoré : {e}")
     if not signals:
         raise RuntimeError("Aucun signal généré (données insuffisantes ?)")
+
+    # Clôtures alignées (contrôle de corrélation, comme en live)
+    closes = pd.DataFrame({t: df["close"] for t, df in prices.items()}).sort_index()
 
     # 2. Calendrier de trading (dates communes, fenêtre demandée)
     all_dates = sorted(set().union(*[set(s.index) for s in signals.values()]))
@@ -220,7 +265,7 @@ def run_backtest(tickers: list[str], *, start: str | None = None,
     cash = INITIAL_CAPITAL
     equity_peak = INITIAL_CAPITAL
     positions: dict[str, _Position] = {}
-    pending: list = []                      # (ticker, proba) à ouvrir à l'open J+1
+    pending: list = []                      # (ticker, proba, règles) à ouvrir à l'open J+1
     trades: list[_Trade] = []
     eq_curve, expo_curve = {}, {}
 
@@ -231,73 +276,86 @@ def run_backtest(tickers: list[str], *, start: str | None = None,
         return float(v) if v is not None and not pd.isna(v) else float("nan")
 
     for date in cal:
-        # --- A. Sorties (stop / take-profit intraday, sinon time-stop au close) ---
+        # --- A. Sorties (stop / objectif intraday, sinon durée max) : strat.exit_reason ---
         for t in list(positions):
             df = prices.get(t)
             if df is None or date not in df.index:
                 continue
             bar = df.loc[date]
             pos = positions[t]
-            exit_px = reason = None
-            if float(bar["low"]) <= pos.stop:
-                exit_px, reason = pos.stop * (1 - slip), "stop"
-            elif float(bar["high"]) >= pos.take:
-                exit_px, reason = pos.take * (1 - slip), "take_profit"
-            elif (date - pos.entry_date).days >= max_hold:
-                exit_px, reason = float(bar["close"]) * (1 - slip), "time"
-            if exit_px is not None:
-                cash += pos.shares * exit_px * (1 - fee)
-                pnl = (exit_px - pos.entry_price) * pos.shares
-                rmult = ((exit_px - pos.entry_price) / (pos.entry_price - pos.stop)
-                         if pos.entry_price > pos.stop else 0.0)
-                trades.append(_Trade(t, str(pos.entry_date.date()), str(date.date()),
-                                     round(pnl, 2), round(rmult, 3), reason))
-                del positions[t]
+            reason = strat.exit_reason(stop=pos.stop, take=pos.take,
+                                       entry_date=pos.entry_date, today=date,
+                                       low=float(bar["low"]), high=float(bar["high"]), p=p)
+            if reason is None:
+                continue
+            exit_px = {"stop_loss": pos.stop, "take_profit": pos.take}.get(
+                reason, float(bar["close"])) * (1 - slip)
+            cash += pos.shares * exit_px * (1 - fee)
+            pnl = (exit_px - pos.entry_price) * pos.shares
+            rmult = ((exit_px - pos.entry_price) / (pos.entry_price - pos.stop)
+                     if pos.entry_price > pos.stop else 0.0)
+            trades.append(_Trade(t, str(pos.entry_date.date()), str(date.date()),
+                                 round(pnl, 2), round(rmult, 3), reason))
+            del positions[t]
 
-        # --- Kill-switch de drawdown (comme le live, MAX_DD_STOP) : si le
-        #     drawdown courant ≥ dd_kill, AUCUNE nouvelle entrée (les positions
-        #     ouvertes restent gérées par leurs stops). ---
-        equity_est = cash + sum(p.shares * float(prices[p.ticker].loc[date]["close"])
-                                for p in positions.values()
-                                if date in prices[p.ticker].index)
-        trading_open = (1 - equity_est / equity_peak if equity_peak else 0.0) < dd_kill
+        # --- Coupe-circuit de drawdown (strat.kill_switch, comme le live) ---
+        equity_est = cash + sum(q.shares * float(prices[q.ticker].loc[date]["close"])
+                                for q in positions.values()
+                                if date in prices[q.ticker].index)
+        drawdown = equity_est / equity_peak - 1 if equity_peak else 0.0
+        trading_open = not strat.kill_switch(drawdown, p)
 
         # --- B. Entrées en attente, exécutées à l'OUVERTURE du jour ---
         orders = 0
         if trading_open:
-            for t, sig_prob in pending:
+            for t, sig_prob, rules in pending:
                 if t in positions or t not in prices or date not in prices[t].index:
                     continue
-                if orders >= MAX_ORDERS_DAY or len(positions) >= MAX_POSITIONS:
+                if orders >= p.max_orders_per_cycle or len(positions) >= p.max_positions:
                     break
                 open_ = float(prices[t].loc[date]["open"])
                 entry = open_ * (1 + slip)
-                order = rm.size_position(t, "buy", entry, equity_est, win_prob=sig_prob)
-                qty = int(order.qty)
-                cost = qty * entry * (1 + fee)
-                if qty < 1 or cost <= 0:
+                budget = strat.entry_budget(cash, equity_est, p)
+                order = rm.size_position(t, "buy", entry,
+                                         strat.position_capital(equity_est, rules),
+                                         win_prob=sig_prob)
+                if order.qty < 1:
                     continue
-                if cash - cost < MIN_CASH_RESERVE * equity_est:     # réserve de cash
+                state = RiskState(capital_total=equity_est, cash_available=max(budget, 0.0),
+                                  deployed=equity_est - cash, exposure_pct=0.0,
+                                  drawdown_current=drawdown)
+                held = {k: {"market_value": v.shares * v.entry_price}
+                        for k, v in positions.items()}
+                window = closes.loc[:date].iloc[-CORR_WINDOW - 1:-1]   # passé uniquement
+                matrix = window[list(held) + [t]] if held and t in window.columns else None
+                order = rm.approve(order, state, held, matrix)
+                if not order.approved:
+                    continue
+                cost = order.qty * entry * (1 + fee)
+                if cost > budget or order.notional < p.min_order_notional:
                     continue
                 cash -= cost
-                positions[t] = _Position(t, date, entry, qty, order.stop_loss,
+                positions[t] = _Position(t, date, entry, order.qty, order.stop_loss,
                                          order.take_profit)
                 orders += 1
         pending = []
 
         # --- C. Scan des signaux à la CLÔTURE → exécution à l'open J+1 ---
         if trading_open:
-            allowed, bonus, _ = _regime(_vix_on(date))
-            if allowed:
-                thr = max(MODEL_SIGNAL_THR, MIN_PROB + bonus)
-                for t, s in signals.items():
-                    p = s.get(date)
-                    if p is not None and p >= thr and t not in positions:
-                        pending.append((t, float(p)))
+            if trend_regime is not None:
+                name = trend_regime.asof(date)
+                rules = strat.regime_rules(name if isinstance(name, str) else "normal", p)
+            else:
+                allowed, bonus, mult = _regime(_vix_on(date), p)
+                rules = {"allow_new": allowed, "prob_bonus": bonus, "size_mult": mult}
+            for t, s in signals.items():
+                prob = s.get(date)
+                if t not in positions and strat.wants_entry(prob, p, rules):
+                    pending.append((t, float(prob), rules))
 
         # --- D. Equity de fin de journée + mise à jour du pic ---
-        mv = sum(p.shares * float(prices[p.ticker].loc[date]["close"])
-                 for p in positions.values() if date in prices[p.ticker].index)
+        mv = sum(q.shares * float(prices[q.ticker].loc[date]["close"])
+                 for q in positions.values() if date in prices[q.ticker].index)
         equity_close = cash + mv
         eq_curve[date] = equity_close
         expo_curve[date] = (mv / equity_close) if equity_close else 0.0
@@ -337,11 +395,12 @@ def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
-    from dotenv import load_dotenv
-    load_dotenv()                          # FRED_API_KEY pour les features macro
 
-    from config import STOCKS
-    us_default = [t for t in STOCKS if "." not in t and "=" not in t]
+    from ml.data_pipeline import load_config
+    u = load_config().get("universes", {})
+    # Univers TRADÉ par le bot (partie US : les prix EUR ne sont pas convertis ici)
+    us_default = [t for t in (u.get("passive_etf", []) + u.get("us_stocks", []))
+                  if "." not in t and "=" not in t]
 
     ap = argparse.ArgumentParser(description="Backtester de la stratégie ML")
     ap.add_argument("--tickers", default=None, help="liste séparée par des virgules")
@@ -349,11 +408,12 @@ def main() -> int:
     ap.add_argument("--end", default=None)
     ap.add_argument("--folds", type=int, default=200,
                     help="plafond de fenêtres walk-forward (auto-borné aux données)")
-    ap.add_argument("--max-hold", type=int, default=MAX_HOLD_DAYS)
+    ap.add_argument("--max-hold", type=int, default=None,
+                    help="surcharge strategy.max_hold_days (défaut : config)")
     ap.add_argument("--history-start", default="2010-01-01",
                     help="début de l'historique utilisé (défaut 2010-01-01)")
-    ap.add_argument("--dd-kill", type=float, default=0.15,
-                    help="kill-switch : pas de nouvelle entrée si drawdown ≥ ce seuil")
+    ap.add_argument("--dd-kill", type=float, default=None,
+                    help="surcharge strategy.max_drawdown_stop (défaut : config)")
     ap.add_argument("--cost-mult", type=float, default=1.0,
                     help="multiplicateur de coûts (sensibilité, ex. 2.0)")
     ap.add_argument("--refresh", action="store_true",
@@ -384,8 +444,10 @@ def main() -> int:
     print(f"  Profit factor   : {m['profit_factor']:>10.2f}")
     print(f"  Win rate        : {m['win_rate']:>10.1%}  ({len(result.trades)} trades)")
     print(f"  Sorties         : {m['exit_reasons']}")
-    print(f"  Réglages        : DD-kill {args.dd_kill:.0%} · coûts ×{args.cost_mult:g}"
-          f" · max_hold {args.max_hold}j")
+    dd = args.dd_kill if args.dd_kill is not None else PARAMS.max_drawdown_stop
+    mh = args.max_hold if args.max_hold is not None else PARAMS.max_hold_days
+    print(f"  Réglages        : DD-kill {dd:.0%} · coûts ×{args.cost_mult:g}"
+          f" · max_hold {mh}j · seuil {PARAMS.min_probability:.0%}")
     print("=" * 58)
     print("  Acceptation :",
           " · ".join(f"{k}={'✅' if v else '❌'}" for k, v in checks.items()))

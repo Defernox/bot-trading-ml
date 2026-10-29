@@ -44,6 +44,14 @@ log = logging.getLogger("execution_engine")
 TRADE_LOG_FILE = Path(__file__).parent.parent / "logs" / "ml_trades.json"
 TRADE_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 
+
+def _client_order_id(ticker: str, kind: str = "entry") -> str:
+    """Identifiant d'ordre lisible et unique : « ml-entry-NVDA-<horodatage> ».
+    Permet d'attribuer sans ambiguïté un ordre du compte partagé au bot ML."""
+    import uuid
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    return f"ml-{kind}-{ticker}-{stamp}-{uuid.uuid4().hex[:6]}"
+
 # ── IBKR : import optionnel ────────────────────────────────────────────────────
 # eventkit (dépendance ib_insync) appelle get_event_loop() à l'import,
 # ce qui lève RuntimeError en Python 3.12+ si aucune boucle n'existe.
@@ -100,7 +108,14 @@ class BrokerBase(ABC):
     ) -> dict: ...
 
     @abstractmethod
-    def close_position(self, ticker: str) -> dict: ...
+    def close_position(self, ticker: str, qty: Optional[float] = None) -> dict: ...
+
+    @abstractmethod
+    def get_open_orders(self, ticker: str) -> list[dict]: ...
+
+    @abstractmethod
+    def place_oco_exit(self, ticker: str, qty: int, stop_price: float,
+                       take_profit_price: float) -> dict: ...
 
     @abstractmethod
     def cancel_all_orders(self) -> None: ...
@@ -208,11 +223,16 @@ class AlpacaBroker(BrokerBase):
             "symbol":        ticker,
             "side":          side,
             "type":          "market",
-            "time_in_force": "day",
+            # GTC et non "day" : avec "day", le stop et l'objectif du bracket
+            # EXPIRAIENT à la clôture du jour d'achat → positions sans aucune
+            # protection chez le broker dès le lendemain (MSFT/GOOGL/ASML depuis
+            # le 27/07, MSFT à +35 % bien au-delà de son objectif +16 %).
+            "time_in_force": "gtc",
             "qty":           str(qty),
             "order_class":   "bracket",
             "stop_loss":     {"stop_price": str(round(stop_price, 2))},
             "take_profit":   {"limit_price": str(round(take_profit_price, 2))},
+            "client_order_id": _client_order_id(ticker),
         }
         result = self._post("/v2/orders", payload)
         log.info(
@@ -239,15 +259,50 @@ class AlpacaBroker(BrokerBase):
         except Exception as e:
             log.warning(f"[ALPACA] listing ordres ouverts {ticker} : {e}")
 
-    def close_position(self, ticker: str) -> dict:
+    def get_open_orders(self, ticker: str) -> list[dict]:
+        """Ordres ouverts d'un symbole (y compris les jambes stop/objectif)."""
+        orders = self._get("/v2/orders", params={"status": "open", "symbols": ticker,
+                                                 "nested": "true"})
+        out = []
+        for o in orders or []:
+            out.append(o)
+            out.extend(o.get("legs") or [])
+        return [o for o in out if o.get("symbol") == ticker]
+
+    def place_oco_exit(self, ticker: str, qty: int, stop_price: float,
+                       take_profit_price: float) -> dict:
+        """Pose (ou repose) la protection d'une position existante : un ordre
+        objectif + un ordre stop liés (l'un annule l'autre), valables jusqu'à
+        annulation."""
+        payload = {
+            "symbol":        ticker,
+            "side":          "sell",
+            "type":          "limit",
+            "time_in_force": "gtc",
+            "qty":           str(int(qty)),
+            "order_class":   "oco",
+            "take_profit":   {"limit_price": str(round(take_profit_price, 2))},
+            "stop_loss":     {"stop_price": str(round(stop_price, 2))},
+            "client_order_id": _client_order_id(ticker, "exit"),
+        }
+        result = self._post("/v2/orders", payload)
+        log.info(f"[ALPACA] Protection posée {ticker} ×{qty} | stop={stop_price:.2f} | "
+                 f"tp={take_profit_price:.2f} | id={result.get('id', '?')}")
+        return result
+
+    def close_position(self, ticker: str, qty: Optional[float] = None) -> dict:
+        """Ferme la position (ou seulement `qty` titres : la part du bot ML quand
+        le symbole est aussi détenu par une autre stratégie du compte)."""
         # D'abord lever les ordres bracket qui « tiennent » la position
         self._cancel_orders_for(ticker)
+        params = {"qty": str(qty)} if qty else None
         last_err = None
         for attempt in range(self.RETRY_MAX):
             try:
                 r = requests.delete(
                     f"{self.base_url}/v2/positions/{ticker}",
                     headers=self._headers(),
+                    params=params,
                     timeout=15,
                 )
                 if not r.ok:
@@ -312,21 +367,42 @@ class IBKRBroker(BrokerBase):
         self._connected = False
         self._tick_rules_cache: dict = {}   # marketRuleId → table d'incréments (ticks variables)
         self._conid_ticker: dict = {}       # conId → ticker (fiabilise la reconstruction)
+        self._fail_count = 0
+        self._next_attempt = 0.0            # monotonic : pas de nouvel essai avant
+        self._bad_contracts: dict[str, str] = {}   # ticker → date (contrat introuvable)
+
+    # Reconnexion espacée : IB Gateway éteint = 777 essais × 3 lignes d'erreur
+    # dans les logs avant (un essai par cycle de 5 min, sans fin).
+    RECONNECT_BASE_S = 300
+    RECONNECT_MAX_S  = 1800
 
     def connect(self) -> bool:
-        """Établit la connexion à IB Gateway/TWS."""
+        """Établit la connexion à IB Gateway/TWS (essais espacés en cas d'échec)."""
         if self._connected and self.ib.isConnected():
             return True
+        now = time.monotonic()
+        if now < self._next_attempt:
+            return False
         try:
             self.ib.connect(self.host, self.port, clientId=self.client_id, timeout=10)
             self._connected = True
+            self._fail_count = 0
+            self._next_attempt = 0.0
             log.info(
                 f"[IBKR] Connecté à {self.host}:{self.port} "
                 f"(clientId={self.client_id})"
             )
             return True
         except Exception as e:
-            log.error(f"[IBKR] Connexion échouée : {e}")
+            self._fail_count += 1
+            wait = min(self.RECONNECT_BASE_S * self._fail_count, self.RECONNECT_MAX_S)
+            self._next_attempt = now + wait
+            msg = (f"[IBKR] Connexion échouée ({e}) — prochain essai dans "
+                   f"{wait // 60:.0f} min")
+            if self._fail_count == 1 or self._fail_count % 12 == 0:
+                log.error(msg)
+            else:
+                log.debug(msg)
             return False
 
     def disconnect(self) -> None:
@@ -474,12 +550,17 @@ class IBKRBroker(BrokerBase):
         stop_price:        float,
         take_profit_price: float,
     ) -> dict:
+        today = datetime.now(timezone.utc).date().isoformat()
+        if self._bad_contracts.get(ticker) == today:
+            raise RuntimeError(f"Contrat IBKR introuvable pour {ticker} (déjà constaté aujourd'hui)")
         self._ensure_connected()
         contract = self._resolve_contract(ticker)
         qualified = self.ib.qualifyContracts(contract)
         # Contrat non résolu (ex. symbole/exchange invalide) → ne PAS envoyer un
-        # ordre invalide qu'IBKR annulerait (cas SAN.PA error 200).
+        # ordre invalide qu'IBKR annulerait (cas SAN.PA error 200). Mémorisé pour
+        # la journée : avant, l'échec se répétait à chaque cycle (119 fois).
         if not qualified or not getattr(contract, "conId", 0):
+            self._bad_contracts[ticker] = today
             raise RuntimeError(
                 f"Contrat IBKR non résolu pour {ticker} — ordre annulé (vérifier symbole/exchange)"
             )
@@ -498,12 +579,16 @@ class IBKRBroker(BrokerBase):
         parent.orderId   = self.ib.client.getReqId()
         parent.transmit  = False
 
+        # Jambes stop/objectif en GTC : par défaut IBKR les crée « DAY » → elles
+        # expiraient le soir même (même défaut que chez Alpaca).
         stop = StopOrder(exit_side, qty, stop_price)
         stop.parentId  = parent.orderId
+        stop.tif       = "GTC"
         stop.transmit  = False
 
         tp = LimitOrder(exit_side, qty, take_profit_price)
         tp.parentId  = parent.orderId
+        tp.tif       = "GTC"
         tp.transmit  = True   # dernier ordre → transmet tout le groupe
 
         self.ib.placeOrder(contract, parent)
@@ -525,7 +610,48 @@ class IBKRBroker(BrokerBase):
             "take_profit":  take_profit_price,
         }
 
-    def close_position(self, ticker: str) -> dict:
+    def get_open_orders(self, ticker: str) -> list[dict]:
+        """Ordres ouverts (non remplis) d'un ticker."""
+        self._ensure_connected()
+        return [{"id": t.order.orderId, "symbol": ticker,
+                 "side": t.order.action.lower(), "type": t.order.orderType,
+                 "status": t.orderStatus.status}
+                for t in self.ib.openTrades()
+                if self._contract_to_ticker(t.contract) == ticker]
+
+    def _cancel_orders_for(self, ticker: str) -> None:
+        """Annule les ordres ouverts du ticker (jambes stop/objectif GTC) : sans
+        ça, une jambe restée vivante après une clôture ouvrirait une position
+        inverse en se déclenchant."""
+        n = 0
+        for t in self.ib.openTrades():
+            if self._contract_to_ticker(t.contract) == ticker:
+                self.ib.cancelOrder(t.order)
+                n += 1
+        if n:
+            self.ib.sleep(1)
+            log.info(f"[IBKR] {n} ordre(s) ouvert(s) annulé(s) sur {ticker}")
+
+    def place_oco_exit(self, ticker: str, qty: int, stop_price: float,
+                       take_profit_price: float) -> dict:
+        """Protection d'une position existante : stop + objectif liés (groupe OCA,
+        l'un annule l'autre), GTC."""
+        self._ensure_connected()
+        contract = self._resolve_contract(ticker)
+        self.ib.qualifyContracts(contract)
+        stop_price = self._round_to_tick(contract, stop_price)
+        take_profit_price = self._round_to_tick(contract, take_profit_price)
+        group = f"ml-{ticker}-{int(time.time())}"
+        orders = []
+        for o in (StopOrder("SELL", qty, stop_price), LimitOrder("SELL", qty, take_profit_price)):
+            o.tif, o.ocaGroup, o.ocaType = "GTC", group, 1
+            self.ib.placeOrder(contract, o)
+            orders.append(o.orderId)
+        self.ib.sleep(1)
+        log.info(f"[IBKR] Protection posée {ticker} ×{qty} | stop={stop_price} | tp={take_profit_price}")
+        return {"broker": "ibkr", "symbol": ticker, "order_ids": orders}
+
+    def close_position(self, ticker: str, qty: Optional[float] = None) -> dict:
         self._ensure_connected()
         positions = self.get_positions()
         # get_positions renvoie le ticker reconstruit (MC.PA, EURUSD=X) → match direct
@@ -533,9 +659,11 @@ class IBKRBroker(BrokerBase):
         if not pos:
             raise ValueError(f"Position {ticker} introuvable dans IBKR")
 
+        self._cancel_orders_for(ticker)
         contract = self._resolve_contract(ticker)
         self.ib.qualifyContracts(contract)
-        qty   = abs(int(pos["qty"]))
+        held  = abs(int(pos["qty"]))
+        qty   = min(int(qty), held) if qty else held
         side  = "SELL" if float(pos["qty"]) > 0 else "BUY"
         order = MarketOrder(side, qty)
         self.ib.placeOrder(contract, order)
@@ -579,6 +707,12 @@ class IBKRBroker(BrokerBase):
             paris = now_utc + timedelta(hours=1)     # fallback CET (UTC+1)
         if paris.weekday() >= 5:                      # week-end
             return False
+        try:                                          # jours fériés Euronext
+            from ml import market_calendar as mcal
+            if not mcal.is_session_day(mcal.VENUES["XPAR"], paris.date()):
+                return False
+        except Exception:
+            pass
         cur_min = paris.hour * 60 + paris.minute
         return (9 * 60) <= cur_min < (17 * 60 + 30)  # 09:00 → 17:30
 
@@ -711,22 +845,48 @@ class ExecutionEngine:
         self._log_trade(result)
         return result
 
-    def close_position(self, ticker: str, dry_run: bool = False) -> dict:
-        """Ferme une position via le broker approprié."""
+    def close_position(self, ticker: str, dry_run: bool = False,
+                       qty: Optional[float] = None, reason: str = "") -> dict:
+        """Ferme une position via le broker approprié (seulement `qty` titres si
+        précisé : la part du bot ML)."""
         broker = self.route(ticker)
         broker_name = "alpaca" if isinstance(broker, AlpacaBroker) else "ibkr"
 
         if dry_run:
-            log.info(f"[ENGINE] CLOSE {ticker} [DRY RUN]")
+            log.info(f"[ENGINE] CLOSE {ticker}{f' ×{qty}' if qty else ''} [DRY RUN]")
             return {"symbol": ticker, "status": "simulated", "broker": broker_name}
 
-        result = broker.close_position(ticker)
+        result = broker.close_position(ticker, qty=qty)
         self._log_trade({
-            "symbol": ticker, "side": "close",
-            "broker": broker_name,
+            "symbol": ticker, "side": "close", "qty": qty,
+            "broker": broker_name, "reason": reason,
+            "status": (result or {}).get("status", "submitted"),
             "timestamp": datetime.now(timezone.utc).isoformat(),
         })
         return result
+
+    def ensure_protection(self, entry: dict, dry_run: bool = False) -> str:
+        """Vérifie qu'une position du bot a bien son stop et son objectif chez le
+        broker ; les repose sinon (ordres expirés, position reprise au démarrage).
+
+        Returns:
+            "ok" (déjà protégée) | "placed" | "dry_run" | "skipped"
+        """
+        ticker = entry.get("ticker", "")
+        stop, take = float(entry.get("stop") or 0), float(entry.get("take") or 0)
+        qty = int(float(entry.get("qty") or 0))
+        if not ticker or qty < 1 or stop <= 0 or take <= 0:
+            return "skipped"
+        broker = self.route(ticker)
+        open_orders = broker.get_open_orders(ticker)
+        exits = [o for o in open_orders if str(o.get("side", "")).lower() == "sell"]
+        if exits:
+            return "ok"
+        if dry_run:
+            log.info(f"[ENGINE] {ticker} sans protection — stop/objectif à reposer [DRY RUN]")
+            return "dry_run"
+        broker.place_oco_exit(ticker, qty, stop, take)
+        return "placed"
 
     def get_all_positions(self) -> list[dict]:
         """Consolide les positions de tous les brokers connectés."""

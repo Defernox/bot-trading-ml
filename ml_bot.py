@@ -1,19 +1,20 @@
 """
 ml_bot.py — Orchestrateur principal du bot ML
 ===============================================
-Point d'entrée autonome qui :
-  1. Charge la configuration YAML
-  2. Initialise tous les modules ML
-  3. Tourne en boucle continue :
-       - Fetch données OHLCV + macro
-       - Calcule les features
-       - Charge (ou entraîne) les modèles
-       - Génère les signaux
-       - Passe par le risk manager
-       - Exécute via l'execution engine
-       - Met à jour le portfolio tracker
-       - Envoie les alertes Discord
-  4. Rapport quotidien à 23h UTC
+Point d'entrée autonome qui tourne en boucle (un cycle toutes les 5 min) :
+  1. Lit les comptes (Alpaca + IBKR) et réconcilie le REGISTRE des positions ML
+  2. Met à jour le suivi du portefeuille → drawdown → coupe-circuit
+  3. Gère les sorties des positions ML (stop / objectif / durée max) et vérifie
+     que chacune a bien sa protection posée chez le broker
+  4. Régime de marché (tendance + VIX)
+  5. Données : barres TERMINÉES uniquement, macro à la bonne date, contrôle de
+     fraîcheur (un titre aux cours en retard n'est pas tradé)
+  6. Signaux → règles de ml/strategy.py (les MÊMES que le backtest) → risque →
+     exécution (uniquement marché ouvert)
+  7. DCA poche passive, rapport HTML quotidien
+
+La STRATÉGIE (seuils, tailles, sorties, coupe-circuit) vit dans ml/strategy.py et
+la section `strategy:` de config/config.yaml. Ce fichier n'est que la plomberie.
 
 Lancer avec :
     python ml_bot.py
@@ -24,6 +25,7 @@ Lancer avec :
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 import time
@@ -44,13 +46,15 @@ except Exception:
 ROOT = Path(__file__).parent
 sys.path.insert(0, str(ROOT))
 
-from ml.data_pipeline      import DataPipeline
-from ml.feature_engineering import FeatureEngineer
-from ml.ml_model           import MLModel
-from ml.risk_manager       import RiskManager, RiskState
-from ml.execution_engine   import ExecutionEngine, IBKRBroker
-from ml.portfolio_tracker  import PortfolioTracker
-from ml.alert_system       import MLAlertSystem
+from ml import strategy as strat                       # noqa: E402
+from ml.alert_system       import MLAlertSystem        # noqa: E402
+from ml.data_pipeline      import DataPipeline, data_health  # noqa: E402
+from ml.execution_engine   import ExecutionEngine, IBKRBroker  # noqa: E402
+from ml.feature_engineering import FeatureEngineer     # noqa: E402
+from ml.ml_model           import MODELS_DIR, MLModel  # noqa: E402
+from ml.portfolio_tracker  import PortfolioTracker     # noqa: E402
+from ml.positions_book     import PositionsBook        # noqa: E402
+from ml.risk_manager       import RiskManager, RiskState  # noqa: E402
 
 # Statuts retournés par execution_engine considérés comme un succès
 # (dry-run → "simulated" ; live Alpaca → "submitted"/"accepted"/"new"/"filled")
@@ -58,6 +62,13 @@ _OK_STATUSES = {
     "executed", "simulated", "submitted", "accepted",
     "new", "filled", "pending_new", "partially_filled",
 }
+
+# Écart max toléré entre le prix temps réel et la dernière clôture (cours aberrant)
+_MAX_PRICE_GAP = 0.25
+# Fenêtre (séances) pour le contrôle de corrélation entre positions
+_CORR_WINDOW = 120
+# Vérification des protections chez le broker : au plus toutes les 30 min / titre
+_PROTECTION_CHECK_S = 1800
 
 
 # ── Logging ────────────────────────────────────────────────────────────────────
@@ -92,6 +103,11 @@ def _load_cfg(path: str = "config/config.yaml") -> dict:
         return {}
 
 
+def _broker_of(ticker: str) -> str:
+    """US → Alpaca ; actions européennes (.PA, .AS…) et forex (=X) → IBKR."""
+    return "ibkr" if ("=X" in ticker or "." in ticker) else "alpaca"
+
+
 # ── Bot principal ──────────────────────────────────────────────────────────────
 
 class MLBot:
@@ -100,22 +116,13 @@ class MLBot:
 
     États internes :
       - models     : {ticker → MLModel}
-      - last_train : {ticker → datetime}
-      - last_daily : datetime de l'envoi du dernier rapport journalier
+      - last_train : {ticker → datetime d'entraînement du modèle}
+      - book       : registre des positions ouvertes PAR LE BOT (data/ml_positions.json)
     """
 
-    # Intervalles par défaut (modifiables via config)
-    SCAN_INTERVAL_SEC:  int = 300       # 5 min entre chaque scan
-    RETRAIN_INTERVAL_H: int = 24        # ré-entraînement toutes les 24h
-    DAILY_REPORT_H:     int = 23        # rapport à 23h UTC
-    MIN_PROB:           float = 0.60    # probabilité minimale pour agir
-    MAX_DD_STOP:        float = 0.15    # arrêt auto si drawdown > 15%
+    SCAN_INTERVAL_SEC: int = 300        # 5 min entre chaque cycle (config bot.scan_interval_sec)
+    DAILY_REPORT_H:    int = 23         # rapport HTML à 23h UTC
 
-    # Garde-fous d'exécution (anti-burst à l'ouverture)
-    MAX_ORDERS_PER_CYCLE: int   = 3     # max 3 ordres par cycle (évite le burst)
-    MIN_CASH_RESERVE:     float = 0.10  # garder ≥10% de cash non engagé
-    MIN_ORDER_NOTIONAL:   float = 200.0 # notionnel min d'un ordre (sous ce seuil =
-                                         # budget broker à ~0 → on reporte, pas de qty=1)
     TRADE_IBKR:           bool  = True  # ✅ exécution IBKR (actions EU) validée en live
                                          # (tick Euronext arrondi + routage SMART → ordres remplis).
     TRADE_FOREX:          bool  = False # ⚠️ forex : IBKR rejette (err 201 — synchro permission
@@ -139,12 +146,10 @@ class MLBot:
         self.dry_run      = dry_run
         self.force_retrain = force_retrain
 
-        # Paramètres depuis config
-        bot_cfg = self.cfg.get("bot", {})
-        self.SCAN_INTERVAL_SEC  = bot_cfg.get("scan_interval_sec",  self.SCAN_INTERVAL_SEC)
-        self.RETRAIN_INTERVAL_H = bot_cfg.get("retrain_interval_h", self.RETRAIN_INTERVAL_H)
-        self.MIN_PROB           = bot_cfg.get("min_probability",     self.MIN_PROB)
-        self.MAX_DD_STOP        = bot_cfg.get("max_drawdown_stop",   self.MAX_DD_STOP)
+        # Stratégie (source unique, partagée avec ml/backtest.py)
+        self.params = strat.StrategyParams.from_config(self.cfg)
+        bot_cfg = self.cfg.get("bot") or {}
+        self.SCAN_INTERVAL_SEC = int(bot_cfg.get("scan_interval_sec", self.SCAN_INTERVAL_SEC))
 
         # Modules ML
         self.pipeline   = DataPipeline(config_path)
@@ -153,6 +158,7 @@ class MLBot:
         self.engine     = ExecutionEngine()
         self.tracker    = PortfolioTracker(config_path)
         self.alerts     = MLAlertSystem()
+        self.book       = PositionsBook()
 
         # État interne
         self.models:      dict[str, MLModel]   = {}
@@ -160,6 +166,11 @@ class MLBot:
         self.last_daily:  Optional[datetime]   = None
         self.iteration:   int                  = 0
         self._running:    bool                 = False
+        self._once_marks: dict[str, str]       = {}   # clé → jour (actions 1×/jour)
+        self._signal_sent: dict[str, str]      = {}   # ticker → séance déjà signalée
+        self._protect_checked: dict[str, float] = {}  # ticker → monotonic
+        self._stale_this_cycle: list[dict]     = []
+        self._rules: dict = strat.regime_rules("normal", self.params)
 
         # Créer le répertoire de logs
         (ROOT / "logs").mkdir(exist_ok=True)
@@ -168,15 +179,19 @@ class MLBot:
 
     def start(self) -> None:
         """Démarre la boucle principale."""
+        p = self.params
         log.info("=" * 60)
         log.info("  ML Bot — Démarrage")
         log.info(f"  dry_run={self.dry_run} | force_retrain={self.force_retrain}")
+        log.info(f"  Stratégie : proba ≥ {p.min_probability:.0%} (+{p.stress_prob_bonus:.0%} en stress) "
+                 f"| sortie {p.max_hold_days} j | ≤ {p.max_positions} positions "
+                 f"| coupe-circuit DD {p.max_drawdown_stop:.0%}")
         log.info("=" * 60)
 
         self.alerts.bot_started({
             "dry_run":      self.dry_run,
             "scan_interval": f"{self.SCAN_INTERVAL_SEC}s",
-            "min_prob":     f"{self.MIN_PROB:.0%}",
+            "min_prob":     f"{p.min_probability:.0%}",
         })
 
         self._running = True
@@ -210,82 +225,119 @@ class MLBot:
         self._running = False
         log.info("Arrêt du bot ML...")
 
+    # ── Utilitaires ───────────────────────────────────────────────────────
+
+    def _once(self, key: str, now: Optional[datetime] = None) -> bool:
+        """True la première fois de la journée (UTC) pour cette clé."""
+        day = (now or datetime.now(timezone.utc)).date().isoformat()
+        if self._once_marks.get(key) == day:
+            return False
+        self._once_marks[key] = day
+        return True
+
+    def _system_alert(self, title: str, message: str) -> None:
+        try:
+            from discord_alert import send_custom_alert
+            send_custom_alert(alert_type="SYSTEME", title=title, message=message,
+                              color="yellow")
+        except Exception as e:
+            log.debug(f"Alerte système non envoyée : {e}")
+
+    def _market_open(self, ticker: str) -> bool:
+        """Marché du titre ouvert ? (horloge Alpaca pour les US, calendrier pour IBKR)."""
+        try:
+            if _broker_of(ticker) == "ibkr":
+                return IBKRBroker.is_market_open(ticker)
+            cache = getattr(self, "_alpaca_open_cache", None)
+            if cache is None:
+                cache = self.engine.alpaca.is_market_open()
+                self._alpaca_open_cache = cache
+            return bool(cache)
+        except Exception:
+            return False
+
     # ── Cycle principal ───────────────────────────────────────────────────
 
     def _run_cycle(self, universes: dict[str, list[str]]) -> None:
-        """Exécute un cycle complet de scan → signal → exécution."""
+        """Exécute un cycle complet : comptes → sorties → signaux → exécution."""
         now = datetime.now(timezone.utc)
+        p = self.params
         log.info(f"\n── Cycle #{self.iteration} — {now.strftime('%Y-%m-%d %H:%M UTC')} ──")
+        self._alpaca_open_cache = None
+        self._stale_this_cycle = []
 
         try:
-            # 1. Données macro (une fois par cycle)
-            macro = self._fetch_macro_safe()
-
-            # 2. Récupérer l'état du compte et des positions
+            # 1. Comptes + positions des deux brokers
             account, positions = self._get_account_state()
             if account is None:
                 log.warning("Impossible de récupérer le compte — cycle ignoré")
                 return
+            current_prices = {pp["symbol"]: float(pp.get("current_price", 0))
+                              for pp in positions if pp.get("current_price")}
 
-            # 3. Calculer l'état du risque
-            current_prices = {p["symbol"]: float(p.get("current_price", 0))
-                              for p in positions if p.get("current_price")}
-            risk_state = self.risk.compute_state(account, positions)
+            # 2. Registre ML ↔ brokers (positions fermées chez le broker par stop/objectif)
+            self._sync_book(positions, current_prices)
+
+            # 3. Suivi du portefeuille + drawdown (coupe-circuit)
+            snapshot = self.tracker.update(account, positions, current_prices)
+            if self._once("drift", now):
+                drift_alerts = self.tracker.check_allocation_drift()
+                if drift_alerts:
+                    self.alerts.allocation_drift(drift_alerts)
+            risk_state = self.risk.compute_state(account, positions,
+                                                 history=self.tracker.equity_curve())
+            self._risk_state = risk_state
             log.info(
                 f"  Compte : ${risk_state.capital_total:,.0f} | "
                 f"cash ${risk_state.cash_available:,.0f} | "
                 f"expo {risk_state.exposure_pct:.0%} | "
-                f"mode={risk_state.mode}"
+                f"DD {risk_state.drawdown_current:.1%} | "
+                f"positions ML {len(self.book)} | mode={risk_state.mode}"
             )
 
-            # 4. Vérifier le drawdown critique
-            if risk_state.drawdown_current <= -self.MAX_DD_STOP:
+            # 4. Sorties des positions ML + protections chez le broker
+            self._manage_exits(current_prices, now)
+
+            # 5. Coupe-circuit de drawdown (même règle que le backtest)
+            if strat.kill_switch(risk_state.drawdown_current, p):
                 log.critical(
-                    f"Drawdown critique {risk_state.drawdown_current:.1%} ≥ "
-                    f"{self.MAX_DD_STOP:.0%} — bot en pause"
+                    f"Drawdown {risk_state.drawdown_current:.1%} ≥ "
+                    f"{p.max_drawdown_stop:.0%} — aucune nouvelle entrée"
                 )
-                self.alerts.drawdown_alert(
-                    risk_state.drawdown_current,
-                    -self.MAX_DD_STOP,
-                    risk_state.capital_total,
-                )
-                return  # ne pas trader
-
-            # 5. Vérifier les stops sur positions ouvertes
-            if positions and current_prices:
-                self._check_stops(positions, current_prices, risk_state)
-
-            # 6. Mise à jour du tracker
-            snapshot = self.tracker.update(account, positions, current_prices)
-            drift_alerts = self.tracker.check_allocation_drift()
-            if drift_alerts:
-                self.alerts.allocation_drift(drift_alerts)
-
-            # 6bis. Régime de marché (filtre VIX) — adapte l'agressivité du bot
-            from ml.market_regime import get_regime
-            self._regime = get_regime()
-            prev_regime = getattr(self, "_last_regime_name", None)
-            if self._regime["regime"] != prev_regime:
-                log.info(f"  Régime marché : {self._regime['regime'].upper()} "
-                         f"(VIX {self._regime['vix']}) — "
-                         f"seuil prob +{self._regime['prob_bonus']:.0%}, "
-                         f"tailles ×{self._regime['size_mult']}")
-                if prev_regime is not None:   # pas d'alerte au tout 1er cycle
-                    self._notify_regime_change(prev_regime, self._regime)
-                self._last_regime_name = self._regime["regime"]
-
-            if not self._regime["allow_new"]:
-                log.warning(f"  RÉGIME CRISE (VIX {self._regime['vix']}) — "
-                            f"aucune nouvelle entrée, gestion des stops uniquement")
+                if self._once("kill_switch", now):
+                    self.alerts.drawdown_alert(risk_state.drawdown_current,
+                                               -p.max_drawdown_stop,
+                                               risk_state.capital_total)
                 return
 
-            # 7. Budget d'exécution du cycle PAR BROKER (compta unifiée) :
-            #    un ordre US tire sur le cash Alpaca, un ordre EU sur le cash IBKR.
-            reserve = 1 - self.MIN_CASH_RESERVE
-            bc = getattr(self, "_broker_cash", {})
-            self._cycle_cash_by_broker = {
-                "alpaca": float(bc.get("alpaca", risk_state.cash_available)) * reserve,
-                "ibkr":   float(bc.get("ibkr", 0)) * reserve,
+            # 6. Régime de marché (tendance + VIX) → règles de la stratégie
+            from ml.market_regime import get_regime
+            reg = get_regime()
+            self._regime = reg
+            self._rules = strat.regime_rules(reg["regime"], p)
+            prev_regime = getattr(self, "_last_regime_name", None)
+            if reg["regime"] != prev_regime:
+                log.info(f"  Régime marché : {reg['regime'].upper()} "
+                         f"(VIX {reg['vix']}) — seuil "
+                         f"{strat.entry_threshold(p, self._rules):.0%}, "
+                         f"tailles ×{self._rules['size_mult']}")
+                if prev_regime is not None:   # pas d'alerte au tout 1er cycle
+                    self._notify_regime_change(prev_regime, reg)
+                self._last_regime_name = reg["regime"]
+
+            if not self._rules["allow_new"]:
+                log.warning(f"  RÉGIME CRISE (VIX {reg['vix']}) — "
+                            f"aucune nouvelle entrée, gestion des sorties uniquement")
+                return
+
+            # 7. Macro à la bonne date (+ contrôle de fraîcheur)
+            macro = self._fetch_macro_safe(now)
+
+            # 8. Budgets du cycle PAR BROKER : cash − réserve (fraction du capital)
+            self._cycle_budget = {
+                b: strat.entry_budget(self._broker_cash.get(b, 0.0),
+                                      self._broker_equity.get(b, 0.0), p)
+                for b in ("alpaca", "ibkr")
             }
             self._cycle_orders = 0
             # Tickers avec ordre en attente → exclus du scan (anti-rachat en boucle)
@@ -293,29 +345,110 @@ class MLBot:
             if self._open_order_tickers:
                 log.info(f"  Ordres en attente (exclus) : {', '.join(sorted(self._open_order_tickers))}")
 
-            # 8. Scanner les univers pour des signaux
+            # 9. Scanner les univers
             all_signals: list[dict] = []
             for pocket, tickers in universes.items():
-                pocket_signals = self._scan_pocket(
-                    pocket, tickers, macro, risk_state, positions
-                )
-                all_signals.extend(pocket_signals)
+                all_signals.extend(self._scan_pocket(pocket, tickers, macro, risk_state, positions))
 
             if all_signals:
-                log.info(f"  {len(all_signals)} signal(s) généré(s)")
+                log.info(f"  {len(all_signals)} ordre(s) d'entrée passé(s)")
             else:
-                log.info("  Aucun signal cette itération")
+                log.info("  Aucune entrée cette itération")
+            self._report_stale_data(now)
 
-            # 8bis. DCA poche passive (rééquilibrage automatique vers la cible 50%)
+            # 10. DCA poche passive (rééquilibrage automatique vers la cible 50%)
             self._maybe_dca(snapshot)
 
-            # 9. Rapport quotidien (si 23h UTC)
+            # 11. Rapport quotidien (si 23h UTC)
             if self._should_send_daily_report(now):
                 self._send_daily_report(snapshot, positions)
 
         except Exception as e:
             log.error(f"Erreur dans le cycle #{self.iteration} : {e}", exc_info=True)
             self.alerts.system_error("cycle", str(e))
+
+    # ── Registre des positions ML ─────────────────────────────────────────
+
+    def _sync_book(self, positions: list[dict], current_prices: dict[str, float]) -> None:
+        """Initialise (1re fois) puis réconcilie le registre avec les brokers."""
+        try:
+            if not self.book.exists():
+                self.book.bootstrap(positions, risk_manager=self.risk)
+            removed = self.book.reconcile(positions,
+                                          brokers_ok=getattr(self, "_brokers_ok", {"alpaca"}))
+        except Exception as e:
+            log.warning(f"  Registre ML : réconciliation impossible ({e})")
+            return
+        for e in removed:
+            t = e.get("ticker", "?")
+            entry = float(e.get("entry_price") or 0)
+            last = current_prices.get(t) or self._last_close(t) or entry
+            kind = "take_profit" if (e.get("take") and last >= 0.99 * float(e["take"])) else "stop_loss"
+            pnl = (last - entry) / entry if entry > 0 else 0.0
+            log.info(f"  Position ML {t} fermée chez le broker ({kind}, ~{pnl:+.1%})")
+            try:
+                self.alerts.stop_hit(ticker=t, stop_type=kind, entry=entry,
+                                     exit_price=last, pnl_pct=pnl)
+            except Exception:
+                pass
+
+    def _manage_exits(self, current_prices: dict[str, float], now: datetime) -> None:
+        """Sorties stop / objectif / durée max des positions ML, puis vérification
+        de leur protection chez le broker (stop + objectif GTC)."""
+        book = dict(self.book.items())
+        if not book:
+            return
+        # Prix manquant (IBKR non lu) → dernière clôture connue
+        prices = dict(current_prices)
+        for t in book:
+            if not prices.get(t):
+                px = self._last_close(t)
+                if px:
+                    prices[t] = px
+
+        for hit in self.risk.check_exits(book, prices, today=now, params=self.params):
+            ticker = hit["ticker"]
+            if not self._market_open(ticker):
+                log.debug(f"    [{ticker}] sortie {hit['type']} due mais marché fermé — reportée")
+                continue
+            log.info(f"  {'🎯' if hit['type'] == 'take_profit' else '⏱️' if hit['type'] == 'time' else '🛑'} "
+                     f"Sortie {hit['type']} — {ticker} | P&L={hit['pnl_pct']:+.2%}")
+            try:
+                res = self.engine.close_position(ticker, dry_run=self.dry_run,
+                                                 qty=hit.get("qty"), reason=hit["type"])
+            except Exception as e:
+                log.warning(f"    [{ticker}] Clôture impossible : {e}")
+                continue
+            if (res or {}).get("status", "submitted") in _OK_STATUSES or "id" in (res or {}):
+                if not self.dry_run:
+                    self.book.remove(ticker)
+                self.alerts.stop_hit(ticker=ticker, stop_type=hit["type"],
+                                     entry=hit.get("entry_price", 0),
+                                     exit_price=hit["current_price"], pnl_pct=hit["pnl_pct"])
+
+        # Protection chez le broker (au plus toutes les 30 min par position)
+        mono = time.monotonic()
+        for t, e in self.book.items():
+            if mono - self._protect_checked.get(t, 0.0) < _PROTECTION_CHECK_S:
+                continue
+            if not self._market_open(t):
+                continue
+            if e.get("broker", "alpaca") == "ibkr" and "ibkr" not in getattr(self, "_brokers_ok", set()):
+                continue
+            self._protect_checked[t] = mono
+            try:
+                status = self.engine.ensure_protection(e, dry_run=self.dry_run)
+                if status == "placed":
+                    log.info(f"  🛡️ {t} : stop {e['stop']:.2f} / objectif {e['take']:.2f} reposés chez le broker")
+            except Exception as ex:
+                log.warning(f"    [{t}] Protection non vérifiée : {ex}")
+
+    def _last_close(self, ticker: str) -> Optional[float]:
+        try:
+            df = self.pipeline.fetch_ohlcv(ticker, period=self.params.history_period)
+            return float(df["close"].iloc[-1]) if not df.empty else None
+        except Exception:
+            return None
 
     # ── Scan par poche ────────────────────────────────────────────────────
 
@@ -327,22 +460,24 @@ class MLBot:
         risk_state: RiskState,
         positions:  list[dict],
     ) -> list[dict]:
-        """Scanne tous les tickers d'une poche et retourne les signaux actionnables."""
+        """Scanne tous les tickers d'une poche et retourne les ordres passés."""
         signals = []
         if not tickers:
             return signals
 
         log.debug(f"  Scan poche '{pocket}' — {len(tickers)} ticker(s)")
-        # "Déjà engagé" = position ouverte OU ordre en attente (évite le rachat en
-        # boucle si un ordre EU/IBKR n'est pas encore rempli).
-        existing = {p.get("symbol", "") for p in positions}
+        # « Déjà engagé » = position (tout propriétaire : jamais deux stratégies sur
+        # le même symbole), ordre en attente, ou position ML d'un broker non lu.
+        existing = {pp.get("symbol", "") for pp in positions}
         existing |= getattr(self, "_open_order_tickers", set())
+        existing |= self.book.tickers()
 
         for ticker in tickers:
             try:
                 signal = self._process_ticker(ticker, pocket, macro, risk_state, existing)
                 if signal:
                     signals.append(signal)
+                    existing.add(ticker)
             except Exception as e:
                 log.warning(f"    [{ticker}] Erreur : {e}")
                 continue
@@ -358,157 +493,228 @@ class MLBot:
         existing:   set[str],
     ) -> Optional[dict]:
         """
-        Traite un ticker :
-          - Fetch OHLCV → features → prédiction → sizing → exécution
+        Traite un ticker : données → features → prédiction → règles de stratégie
+        → taille → risque → exécution.
         """
-        # Éviter les doublons
+        p = self.params
         if ticker in existing:
             log.debug(f"    [{ticker}] Position déjà ouverte — skip")
             return None
 
-        # Fetch données
-        df = self.pipeline.fetch_ohlcv(ticker, period="2y")
-        if df.empty or len(df) < 200:
+        # Données : barres terminées + contrôle de fraîcheur
+        df = self.pipeline.fetch_ohlcv(ticker, period=p.history_period)
+        health = data_health(ticker, df)
+        if not health["ok"]:
+            self._stale_this_cycle.append(health)
+            return None
+        if len(df) < 200:
             log.debug(f"    [{ticker}] Données insuffisantes ({len(df)} barres)")
             return None
 
-        # Features
-        X, y = self.fe.build_feature_matrix(df, macro, forward_days=5, threshold=0.01)
+        # Features + modèle
+        X, y = self.fe.build_feature_matrix(df, macro, forward_days=p.forward_days,
+                                            threshold=p.target_threshold, ticker=ticker)
         if X.empty:
             return None
-
-        # Charger ou entraîner le modèle
         model = self._get_or_train_model(ticker, X, y)
         if model is None:
             return None
 
-        # Prédiction — seuil relevé en régime stress (signaux à forte conviction)
-        signal_val, prob = model.predict_latest(X)
-        log.debug(f"    [{ticker}] signal={signal_val} | prob={prob:.2%}")
+        # Indicateurs de la DERNIÈRE séance terminée (pas X.iloc[-1] : X s'arrête
+        # forward_days séances plus tôt — bug corrigé le 28/10/2026)
+        X_live = self.fe.latest_features(df, macro, fill_values=X.median(numeric_only=True),
+                                         ticker=ticker)
+        if X_live.empty:
+            return None
+        _, prob = model.predict_latest(X_live)
+        bar_date = str(df.index[-1].date())
+        log.debug(f"    [{ticker}] séance {bar_date} | prob={prob:.2%}")
 
-        regime = getattr(self, "_regime", None) or {"prob_bonus": 0.0, "size_mult": 1.0}
-        min_prob = self.MIN_PROB + regime["prob_bonus"]
-        if signal_val != 1 or prob < min_prob:
-            if signal_val == 1 and prob >= self.MIN_PROB:
-                log.info(f"    [{ticker}] prob {prob:.0%} < seuil stress {min_prob:.0%} — écarté (régime {regime.get('regime','?')})")
+        # Règle d'entrée (seuil + bonus de régime) — identique au backtest
+        rules = self._rules
+        if not strat.wants_entry(prob, p, rules):
+            if prob >= p.min_probability and self._once(f"regime-skip-{ticker}-{bar_date}"):
+                log.info(f"    [{ticker}] prob {prob:.0%} < seuil {strat.entry_threshold(p, rules):.0%} "
+                         f"— écarté (régime {rules['regime']})")
             return None
 
-        # Prix courant
-        try:
-            import yfinance as yf
-            entry_price = float(yf.Ticker(ticker).fast_info.last_price)
-            if entry_price <= 0:
-                return None
-        except Exception as e:
-            log.warning(f"    [{ticker}] Impossible d'obtenir le prix : {e}")
-            return None
-
-        # Type d'actif + broker de destination (compta unifiée)
+        # Destination
         is_forex   = "=X" in ticker
-        is_ibkr    = is_forex or ("." in ticker)
+        broker     = _broker_of(ticker)
         asset_type = "forex" if is_forex else "stock"
-        broker     = "ibkr" if is_ibkr else "alpaca"
+        if broker == "ibkr" and not self.TRADE_IBKR:
+            return self._signal_only(ticker, bar_date, prob, model, "IBKR désactivé")
+        if is_forex and not self._forex_allowed():
+            return self._signal_only(ticker, bar_date, prob, model, "permission forex IBKR en attente")
+        if broker not in getattr(self, "_brokers_ok", {"alpaca"}):
+            return self._signal_only(ticker, bar_date, prob, model,
+                                     f"{broker.upper()} non connecté (IB Gateway éteint ?)")
 
-        # ATR courant (pour des stops forex adaptés à la volatilité)
-        atr = None
-        try:
-            if "atr_14" in X.columns:
-                v = float(X["atr_14"].iloc[-1])
-                atr = v if v > 0 else None
-        except Exception:
-            atr = None
-
-        # Sizing via Kelly — contre le cash du BON broker (US→Alpaca, EU→IBKR),
-        # décrémenté à chaque ordre du cycle (évite le sur-engagement).
-        # En régime stress, le capital de sizing est réduit (×size_mult).
-        cycle_cash = getattr(self, "_cycle_cash_by_broker", {}).get(broker, risk_state.cash_available)
-        order = self.risk.size_position(
-            ticker=ticker,
-            side="buy",
-            entry_price=entry_price,
-            capital=cycle_cash * regime["size_mult"],
-            win_prob=prob,
-            asset_type=asset_type,
-            atr=atr,
-        )
-
-        # Approbation risque
-        order = self.risk.approve(order, risk_state, [], {})
-
-        if not order.approved:
-            log.debug(f"    [{ticker}] Ordre refusé : {order.reject_reason}")
+        # Prix d'entrée estimé (contrôlé contre la dernière clôture)
+        last_close = float(df["close"].iloc[-1])
+        entry_price = self._live_price(ticker, last_close)
+        if entry_price is None:
             return None
 
-        # Alerte signal — TOUJOURS envoyée (visible dans le dashboard même si non exécuté)
-        self.alerts.signal(
-            ticker=ticker,
-            side="buy",
-            prob=prob,
-            model=getattr(model, "model_type", "XGBoost"),
-            features=model.feature_importance(),
-            kelly_f=order.kelly_f,
-            notional=order.notional,
+        # Taille : fraction Kelly du CAPITAL du compte (× régime), bornée par le budget
+        equity = float(self._broker_equity.get(broker, 0.0))
+        budget = float(self._cycle_budget.get(broker, 0.0))
+        atr = None
+        if "atr_14" in X_live.columns:
+            v = float(X_live["atr_14"].iloc[-1])
+            atr = v if v > 0 else None
+        order = self.risk.size_position(
+            ticker=ticker, side="buy", entry_price=entry_price,
+            capital=strat.position_capital(equity, rules),
+            win_prob=prob, asset_type=asset_type, atr=atr,
         )
+        state_b = RiskState(
+            capital_total=equity, cash_available=max(budget, 0.0),
+            deployed=risk_state.deployed, exposure_pct=risk_state.exposure_pct,
+            drawdown_current=risk_state.drawdown_current, mode=risk_state.mode,
+        )
+        if order.qty >= 1:
+            book_pos = {t: {"market_value": float(e.get("qty", 0)) * float(e.get("entry_price", 0))}
+                        for t, e in self.book.items()}
+            order = self.risk.approve(order, state_b, book_pos,
+                                      self._price_matrix(list(book_pos) + [ticker]))
+        if not order.approved or order.qty < 1:
+            if self._once(f"reject-{ticker}-{bar_date}"):
+                log.info(f"    [{ticker}] signal {prob:.0%} non retenu : "
+                         f"{order.reject_reason or 'budget insuffisant pour 1 titre'}")
+            return None
+
+        # Alerte signal : UNE par titre et par séance (avant : à chaque cycle)
+        self._alert_signal(ticker, bar_date, prob, model, order)
 
         # ── Garde-fous d'exécution ───────────────────────────────────────
-        # 1. IBKR globalement désactivé (sécurité)
-        if is_ibkr and not self.TRADE_IBKR:
-            log.info(f"    [{ticker}] Signal généré mais NON exécuté (IBKR désactivé)")
+        if not self._market_open(ticker):
+            log.debug(f"    [{ticker}] signal valide — exécution à l'ouverture")
             return None
-        # 2. Forex : non exécuté tant que la permission IBKR n'est pas validée
-        #    (flag dynamique — check_forex_permission.py l'active sans redémarrage)
-        if is_forex and not self._forex_allowed():
-            log.info(f"    [{ticker}] Signal forex généré mais NON exécuté (permission IBKR en attente)")
+        if self._cycle_orders >= p.max_orders_per_cycle:
+            log.info(f"    [{ticker}] Plafond {p.max_orders_per_cycle} ordres/cycle atteint — reporté")
             return None
-        # 3. Plafond d'ordres par cycle (anti-burst à l'ouverture)
-        if getattr(self, "_cycle_orders", 0) >= self.MAX_ORDERS_PER_CYCLE:
-            log.info(f"    [{ticker}] Plafond {self.MAX_ORDERS_PER_CYCLE} ordres/cycle atteint — reporté au prochain cycle")
+        if len(self.book) + self._cycle_orders >= p.max_positions:
+            log.info(f"    [{ticker}] {p.max_positions} positions ML déjà ouvertes — skip")
             return None
-        # 4. Ordre dérisoire : budget broker à ~0 (ex. cash IBKR illisible) → le
-        #    sizing retombe sur qty=1 / notionnel $0. On REFUSE plutôt que de
-        #    polluer le compte d'ordres d'1 action (bug MC.PA/OR.PA accumulés 1 à 1).
-        if order.notional < self.MIN_ORDER_NOTIONAL or order.qty < 1:
-            log.info(f"    [{ticker}] Ordre dérisoire (notionnel ${order.notional:,.0f}) — "
-                     f"budget {broker} insuffisant ce cycle, reporté")
+        if order.notional < p.min_order_notional:
+            log.info(f"    [{ticker}] Ordre dérisoire (${order.notional:,.0f}) — skip")
             return None
-        # 5. Cash restant suffisant SUR LE BON BROKER (US→Alpaca, EU→IBKR)
-        broker_remaining = getattr(self, "_cycle_cash_by_broker", {}).get(broker, 0)
-        if order.notional > broker_remaining:
-            log.info(f"    [{ticker}] Cash {broker} insuffisant (reste ${broker_remaining:,.0f}) — skip")
+        if order.notional > budget:
+            log.info(f"    [{ticker}] Cash {broker} insuffisant (reste ${budget:,.0f}) — skip")
             return None
 
         # Exécution
         result = self.engine.execute_signal(order, dry_run=self.dry_run)
-
-        if result.get("status") in _OK_STATUSES:
-            self.alerts.order_executed(result)
-            # Trade log (page Ordres du dashboard) : avant, seul le système à
-            # règles (mort) y écrivait → l'historique semblait gelé.
-            if not self.dry_run:
-                try:
-                    from trading_engine import log_trade
-                    log_trade(ticker, order.side, order.notional,
-                              score=int(prob * 100), order=result,
-                              ia_reason=f"Bot ML ({broker})")
-                except Exception:
-                    log.debug("trade_log non mis à jour", exc_info=True)
-            # Décrémenter le budget du BON broker (anti sur-engagement, par compte)
-            if hasattr(self, "_cycle_cash_by_broker"):
-                self._cycle_cash_by_broker[broker] = \
-                    self._cycle_cash_by_broker.get(broker, 0) - order.notional
-            self._cycle_orders = getattr(self, "_cycle_orders", 0) + 1
-            log.info(
-                f"  ✅ [{ticker}] Ordre {'[DRY-RUN] ' if self.dry_run else ''}exécuté "
-                f"({broker}) — notionnel ${order.notional:,.0f} | prob={prob:.0%} "
-                f"| ordre {self._cycle_orders}/{self.MAX_ORDERS_PER_CYCLE} du cycle"
-            )
-            return result
-        else:
+        if result.get("status") not in _OK_STATUSES:
             log.warning(f"    [{ticker}] Exécution échouée : "
                         f"{result.get('error') or result.get('status') or 'statut inconnu'}")
             return None
 
+        self.alerts.order_executed(result)
+        if not self.dry_run:
+            # Registre ML : la position appartient au bot (sorties, protection)
+            self.book.add(ticker, broker=broker, qty=order.qty,
+                          entry_price=float(result.get("entry_price") or entry_price),
+                          stop=order.stop_loss, take=order.take_profit,
+                          entry_date=datetime.now(timezone.utc).date().isoformat(),
+                          order_id=str(result.get("order_id", "")))
+            try:
+                from trading_engine import log_trade
+                log_trade(ticker, order.side, order.notional,
+                          score=int(prob * 100), order=result,
+                          ia_reason=f"Bot ML ({broker})")
+            except Exception:
+                log.debug("trade_log non mis à jour", exc_info=True)
+        self._cycle_budget[broker] = budget - order.notional
+        self._cycle_orders += 1
+        log.info(
+            f"  ✅ [{ticker}] Ordre {'[DRY-RUN] ' if self.dry_run else ''}exécuté "
+            f"({broker}) — {order.qty} × ${entry_price:,.2f} = ${order.notional:,.0f} "
+            f"| prob={prob:.0%} | ordre {self._cycle_orders}/{p.max_orders_per_cycle} du cycle"
+        )
+        return result
+
+    def _signal_only(self, ticker, bar_date, prob, model, why: str) -> None:
+        if self._signal_sent.get(ticker) != bar_date:
+            self._signal_sent[ticker] = bar_date
+            log.info(f"    [{ticker}] Signal {prob:.0%} NON exécuté ({why})")
+            self.alerts.signal(ticker=ticker, side="buy", prob=prob,
+                               model=getattr(model, "model_type", "xgb"),
+                               features=model.feature_importance())
+        return None
+
+    def _alert_signal(self, ticker, bar_date, prob, model, order) -> None:
+        if self._signal_sent.get(ticker) == bar_date:
+            return
+        self._signal_sent[ticker] = bar_date
+        self.alerts.signal(ticker=ticker, side="buy", prob=prob,
+                           model=getattr(model, "model_type", "xgb"),
+                           features=model.feature_importance(),
+                           kelly_f=order.kelly_f, notional=order.notional)
+
+    def _live_price(self, ticker: str, last_close: float) -> Optional[float]:
+        """Dernier prix (yfinance) — rejeté s'il s'écarte de plus de 25 % de la
+        dernière clôture (cours aberrant) ; repli sur la clôture si indisponible."""
+        try:
+            import yfinance as yf
+            px = float(yf.Ticker(ticker).fast_info.last_price)
+        except Exception:
+            px = 0.0
+        if not px or px <= 0:
+            return last_close if last_close > 0 else None
+        if last_close > 0 and abs(px / last_close - 1) > _MAX_PRICE_GAP:
+            log.warning(f"    [{ticker}] prix {px:.2f} incohérent avec la clôture "
+                        f"{last_close:.2f} — ordre écarté")
+            return None
+        return px
+
+    def _price_matrix(self, tickers: list[str]):
+        """Clôtures récentes (barres terminées) pour le contrôle de corrélation."""
+        import pandas as pd
+        cols = {}
+        for t in dict.fromkeys(tickers):
+            try:
+                df = self.pipeline.fetch_ohlcv(t, period=self.params.history_period)
+                if not df.empty:
+                    s = df["close"].copy()
+                    s.index = pd.DatetimeIndex([d.date() for d in s.index])
+                    cols[t] = s
+            except Exception:
+                continue
+        if not cols:
+            return None
+        return pd.DataFrame(cols).sort_index().tail(_CORR_WINDOW)
+
+    def _report_stale_data(self, now: datetime) -> None:
+        """Titres écartés pour cours en retard : log du cycle + alerte 1×/jour."""
+        stale = self._stale_this_cycle
+        if not stale:
+            return
+        desc = ", ".join(f"{h['ticker']} ({h['last_bar'] or 'vide'}"
+                         + (", cache périmé" if h.get("stale_cache") else "")
+                         + (f", {h['missing']} séance(s) manquante(s)" if h.get("missing") else "")
+                         + ")" for h in stale)
+        log.warning(f"  Cours en retard — titres non tradés : {desc}")
+        if self._once("stale-ohlcv", now):
+            self._system_alert("⚠️ Données de cours en retard",
+                               f"Titres écartés (pas de décision sur des cours anciens) : {desc}")
+
     # ── Modèles ───────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _model_saved_at(ticker: str, model_type: str = "xgb") -> Optional[datetime]:
+        """Date d'entraînement d'un modèle sur disque (méta, sinon date du fichier)."""
+        meta = MODELS_DIR / f"{ticker}_{model_type}_meta.json"
+        try:
+            dt = datetime.fromisoformat(json.loads(meta.read_text(encoding="utf-8"))["saved_at"])
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            pass
+        path = MODELS_DIR / f"{ticker}_{model_type}.joblib"
+        if path.exists():
+            return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+        return None
 
     def _get_or_train_model(
         self,
@@ -518,26 +724,27 @@ class MLBot:
     ) -> Optional[MLModel]:
         """
         Charge le modèle depuis le disque ou l'entraîne si nécessaire.
+        L'âge d'un modèle chargé est sa VRAIE date d'entraînement (avant : l'heure
+        du chargement → un modèle de plusieurs mois passait pour neuf à chaque
+        redémarrage). Un modèle entraîné sur d'autres colonnes est ré-entraîné.
         """
         now = datetime.now(timezone.utc)
-        retrain_delta = timedelta(hours=self.RETRAIN_INTERVAL_H)
+        retrain_delta = timedelta(hours=self.params.retrain_interval_h)
 
-        # Essayer de charger depuis le disque
         if ticker not in self.models:
             try:
                 m = MLModel.load(ticker, "xgb")
-                self.models[ticker]     = m
-                self.last_train[ticker] = now
-                log.debug(f"    [{ticker}] Modèle chargé depuis le disque")
+                if list(m.feature_names_in or []) == list(X.columns):
+                    self.models[ticker] = m
+                    self.last_train[ticker] = self._model_saved_at(ticker) or datetime.min.replace(tzinfo=timezone.utc)
+                    log.debug(f"    [{ticker}] Modèle chargé depuis le disque")
             except FileNotFoundError:
                 pass   # sera entraîné ci-dessous
+            except Exception as e:
+                log.warning(f"    [{ticker}] Modèle illisible ({e}) — ré-entraînement")
 
-        # Ré-entraîner si trop vieux ou absent
-        needs_train = (
-            ticker not in self.models
-            or ticker not in self.last_train
-            or (now - self.last_train.get(ticker, datetime.min.replace(tzinfo=timezone.utc))) >= retrain_delta
-        )
+        last = self.last_train.get(ticker, datetime.min.replace(tzinfo=timezone.utc))
+        needs_train = ticker not in self.models or (now - last) >= retrain_delta
 
         if needs_train:
             log.info(f"    [{ticker}] Entraînement du modèle...")
@@ -550,21 +757,23 @@ class MLBot:
                 log.info(f"    [{ticker}] Modèle entraîné et sauvegardé")
             except Exception as e:
                 log.warning(f"    [{ticker}] Échec entraînement : {e}")
-                return None
+                return self.models.get(ticker)
 
         return self.models.get(ticker)
 
     def _retrain_all(self, universes: dict[str, list[str]]) -> None:
         """Ré-entraîne tous les modèles des univers configurés."""
-        macro = self._fetch_macro_safe()
+        p = self.params
+        macro = self._fetch_macro_safe(datetime.now(timezone.utc))
         for pocket, tickers in universes.items():
             for ticker in tickers:
                 try:
                     log.info(f"  Entraînement [{ticker}]...")
-                    df = self.pipeline.fetch_ohlcv(ticker, period="2y")
+                    df = self.pipeline.fetch_ohlcv(ticker, period=p.history_period)
                     if df.empty or len(df) < 200:
                         continue
-                    X, y = self.fe.build_feature_matrix(df, macro)
+                    X, y = self.fe.build_feature_matrix(df, macro, forward_days=p.forward_days,
+                                                        threshold=p.target_threshold, ticker=ticker)
                     if X.empty:
                         continue
                     model = MLModel(model_type="xgb")
@@ -574,50 +783,6 @@ class MLBot:
                     self.last_train[ticker] = datetime.now(timezone.utc)
                 except Exception as e:
                     log.warning(f"  [{ticker}] Erreur entraînement : {e}")
-
-    # ── Gestion des stops ─────────────────────────────────────────────────
-
-    def _check_stops(
-        self,
-        positions:      list[dict],
-        current_prices: dict[str, float],
-        risk_state:     RiskState,
-    ) -> None:
-        """Vérifie et ferme les positions qui ont touché leur stop."""
-        hits = self.risk.check_stop_hits(positions, current_prices)
-        for hit in hits:
-            ticker  = hit["ticker"]
-            is_ibkr = ("=X" in ticker) or ("." in ticker)
-
-            # Ne pas tenter de clôturer si le marché du broker est FERMÉ : l'ordre de
-            # clôture (market) serait rejeté (403 Alpaca) → on reporte au prochain cycle.
-            try:
-                market_open = (IBKRBroker.is_market_open(ticker) if is_ibkr
-                               else self.engine.alpaca.is_market_open())
-            except Exception:
-                market_open = True   # en cas de doute, on tente
-            if not market_open:
-                log.debug(f"    [{ticker}] Stop {hit['type']} touché mais marché fermé — clôture reportée")
-                continue
-
-            log.info(
-                f"  {'🎯' if hit['type'] == 'take_profit' else '🛑'} "
-                f"Stop {hit['type']} touché — {ticker} | P&L={hit['pnl_pct']:+.2%}"
-            )
-            # Clôture protégée : un échec ne doit pas planter le cycle ni spammer Discord
-            try:
-                close_result = self.engine.close_position(ticker, dry_run=self.dry_run)
-            except Exception as e:
-                log.warning(f"    [{ticker}] Clôture impossible : {e}")
-                continue
-            if close_result.get("status") in _OK_STATUSES:
-                self.alerts.stop_hit(
-                    ticker=ticker,
-                    stop_type=hit["type"],
-                    entry=hit.get("entry_price", 0),
-                    exit_price=current_prices.get(ticker, 0),
-                    pnl_pct=hit["pnl_pct"],
-                )
 
     # ── Compte broker ─────────────────────────────────────────────────────
 
@@ -658,7 +823,7 @@ class MLBot:
 
     def _get_open_order_tickers(self) -> set:
         """
-        Tickers ayant un ordre EN ATTENTE chez l'un des brokers.
+        Tickers ayant un ordre d'ENTRÉE en attente chez l'un des brokers.
         Évite de re-soumettre un ordre déjà placé tant qu'il n'est pas rempli
         (cas critique EU/IBKR : ordre 'PreSubmitted' → pas encore de position).
         """
@@ -672,22 +837,24 @@ class MLBot:
                     tickers.add(s)
         except Exception:
             pass
-        try:
-            for o in self.engine.ibkr.get_orders(limit=100):
-                if str(o.get("status", "")).lower() in pending:
-                    s = o.get("symbol")
-                    if s:
-                        tickers.add(s)
-        except Exception:
-            pass   # IBKR down → on se contente des positions
+        if "ibkr" in getattr(self, "_brokers_ok", set()):
+            try:
+                for o in self.engine.ibkr.get_orders(limit=100):
+                    if str(o.get("status", "")).lower() in pending:
+                        s = o.get("symbol")
+                        if s:
+                            tickers.add(s)
+            except Exception:
+                pass   # IBKR down → on se contente des positions
         return tickers
 
     def _get_account_state(self) -> tuple[Optional[dict], list[dict]]:
         """
         Retourne (account COMBINÉ, positions normalisées) des deux brokers.
-        Le compte combiné agrège le capital Alpaca + IBKR ; le cash par broker est
-        stocké dans self._broker_cash pour un sizing correct (ordre US → cash Alpaca,
-        ordre EU → cash IBKR). C'est l'unification compta multi-compte.
+        Le compte combiné agrège le capital Alpaca + IBKR ; capital et cash PAR
+        broker sont stockés (self._broker_equity / self._broker_cash) pour un
+        sizing correct (ordre US → compte Alpaca, ordre EU → compte IBKR), et
+        self._brokers_ok liste les brokers lus avec succès ce cycle.
         """
         try:
             # ── Alpaca ───────────────────────────────────────────────
@@ -697,6 +864,7 @@ class MLBot:
             a_equity = float(a_acct.get("portfolio_value", a_acct.get("equity", 0)) or 0)
             a_cash   = float(a_acct.get("cash", 0) or 0)
             a_last   = float(a_acct.get("last_equity", a_equity) or a_equity)
+            brokers_ok = {"alpaca"}
 
             # ── IBKR (si connecté) ───────────────────────────────────
             i_equity = i_cash = 0.0
@@ -707,35 +875,33 @@ class MLBot:
                 i_equity = float(i_acct.get("NetLiquidation", 0) or 0)
                 i_cash   = float(i_acct.get("TotalCashValue",
                                  i_acct.get("AvailableFunds", 0)) or 0)
-                positions.extend(self._normalize_positions(ibkr.get_positions(), "ibkr"))
+                i_positions = self._normalize_positions(ibkr.get_positions(), "ibkr")
                 i_read_ok = i_equity > 0
+                if i_read_ok:
+                    positions.extend(i_positions)
+                    brokers_ok.add("ibkr")
             except Exception:
                 pass   # IBKR down → on continue avec Alpaca seul
 
             # Robustesse du cash IBKR : un hoquet de Gateway pendant la lecture
-            # laissait i_cash=0 → budget EU du cycle nul → sizing à qty=1 (notionnel
-            # $0). On garde le dernier cash connu et on l'utilise si la lecture
-            # échoue OU renvoie 0 alors que le compte a clairement de l'equity.
+            # laissait i_cash=0 → budget EU du cycle nul. On garde le dernier
+            # cash connu si la lecture échoue OU renvoie 0 alors que le compte a
+            # clairement de l'equity.
             if i_read_ok and i_cash > 0:
                 self._last_ibkr_cash = i_cash
-            elif i_equity > 0 and i_cash <= 0:
-                # connecté mais cash illisible → repli sur le dernier connu
-                i_cash = float(getattr(self, "_last_ibkr_cash", 0.0))
-            elif not i_read_ok:
-                # lecture totalement échouée → repli sur le dernier connu
+            elif (i_equity > 0 and i_cash <= 0) or not i_read_ok:
                 i_cash = float(getattr(self, "_last_ibkr_cash", 0.0))
 
-            # Même lissage pour l'EQUITY : un hoquet de Gateway pendant la
-            # lecture faisait disparaître ~1 M$ de l'assiette du portefeuille
-            # → daily_return/drawdown aberrants dans le tracker. On garde le
-            # dernier equity connu tant que le process vit.
+            # Même lissage pour l'EQUITY (assiette du tracker : un hoquet de
+            # Gateway faisait disparaître ~1 M$ → daily_return/drawdown aberrants).
             if i_read_ok:
                 self._last_ibkr_equity = i_equity
             else:
                 i_equity = float(getattr(self, "_last_ibkr_equity", 0.0))
 
-            # Cash disponible par broker (pour le sizing par broker)
-            self._broker_cash = {"alpaca": a_cash, "ibkr": i_cash}
+            self._broker_cash   = {"alpaca": a_cash, "ibkr": i_cash}
+            self._broker_equity = {"alpaca": a_equity, "ibkr": i_equity}
+            self._brokers_ok    = brokers_ok
 
             # Compte combiné : capital total = Alpaca + IBKR. Le détail PAR
             # BROKER est transmis au tracker : le P&L quotidien se calcule
@@ -756,18 +922,22 @@ class MLBot:
 
     # ── Macro ─────────────────────────────────────────────────────────────
 
-    def _fetch_macro_safe(self) -> Optional[object]:
-        """Récupère les données macro FRED sans planter le cycle en cas d'erreur."""
+    def _fetch_macro_safe(self, now: Optional[datetime] = None) -> Optional[object]:
+        """Features macro « à la bonne date » (VIX/dollar Yahoo, taux FRED avec leur
+        délai de publication). Une série en retard est signalée (1×/jour), plus
+        jamais recopiée en silence."""
         try:
-            # NAPM (ISM PMI) retiré : série discontinuée sur FRED ("does not exist")
-            return self.pipeline.fetch_macro(
-                self.cfg.get("data", {}).get("fred_series",
-                    ["DGS10", "DGS2", "T10Y2Y", "CPIAUCSL", "VIXCLS",
-                     "DTWEXBGS", "FEDFUNDS"])
-            )
+            macro = self.pipeline.fetch_macro_features(now=now)
         except Exception as e:
             log.warning(f"Données macro non disponibles : {e}")
             return None
+        health = macro.attrs.get("health", {}) if macro is not None else {}
+        stale = {k: h for k, h in health.items() if h.get("stale")}
+        if stale and self._once("macro-stale", now):
+            desc = " ; ".join(f"{k} ({h.get('source')}, dernière valeur {h.get('last_obs')}, "
+                              f"{h.get('missing')} séance(s) de retard)" for k, h in stale.items())
+            self._system_alert("⚠️ Données macro en retard", desc)
+        return macro
 
     # ── Univers ───────────────────────────────────────────────────────────
 

@@ -29,3 +29,8 @@ def _isole_fichiers_etat(tmp_path, monkeypatch):
                         str(tmp_path / "trade_log.json"))
     monkeypatch.setattr(trading_engine, "AUTO_TRADE_FILE",
                         str(tmp_path / "auto_trade.json"))
+    # Journal d'ordres du moteur ML + registre des positions ML (28/10/2026)
+    from ml import execution_engine, positions_book
+    monkeypatch.setattr(execution_engine, "TRADE_LOG_FILE", tmp_path / "ml_trades.json")
+    monkeypatch.setattr(positions_book, "BOOK_FILE", tmp_path / "ml_positions.json")
+    monkeypatch.setattr(positions_book, "ML_TRADES_FILE", tmp_path / "ml_trades.json")

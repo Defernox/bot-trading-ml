@@ -327,6 +327,8 @@ class MLAlertSystem:
         """
         if stop_type == "take_profit":
             emoji, color, label = "🎯", _COLOR["buy"], "Take-profit atteint"
+        elif stop_type == "time":
+            emoji, color, label = "⏱️", _COLOR["neutral"], "Sortie à échéance"
         else:
             emoji, color, label = "🛑", _COLOR["sell"], "Stop-loss déclenché"
 
@@ -336,6 +338,8 @@ class MLAlertSystem:
                     + ("avec un GAIN" if gain else "à PERTE")
                     + f" de {pnl_str} (entrée ${entry:,.2f} → sortie ${exit_price:,.2f}). "
                     + ("Objectif de gain atteint." if stop_type == "take_profit"
+                       else "Durée de détention maximale atteinte (horizon de la stratégie)."
+                       if stop_type == "time"
                        else "Filet de sécurité déclenché pour limiter la perte."))
         embed = {
             "title":       f"{emoji} {label} — {ticker}",

@@ -68,12 +68,37 @@ def _download(ticker: str, start: str) -> pd.DataFrame | None:
     return None
 
 
+def _holds_partial_bar(cached: pd.DataFrame, path: Path, ticker: str) -> bool:
+    """Le cache contient-il une barre de séance capturée AVANT la clôture ?
+    (avant le 28/10/2026 : un téléchargement fait en pleine séance restait servi
+    toute la journée comme s'il s'agissait de la clôture.)"""
+    try:
+        from datetime import timezone
+
+        from ml import market_calendar as mcal
+        last = cached.index[-1].date()
+        written = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+        return written < mcal.session_close(mcal.venue_for(ticker), last)
+    except Exception:
+        return False
+
+
 def load_ohlcv(ticker: str, start: str = "2010-01-01",
-               refresh: bool = True) -> pd.DataFrame | None:
+               refresh: bool = True, completed_only: bool = False) -> pd.DataFrame | None:
     """
     OHLCV daily ajusté pour `ticker` depuis `start`.
-    Sert le cache parquet ; re-télécharge si périmé (> 1 jour) et refresh=True.
+    Sert le cache parquet ; re-télécharge si périmé (> 1 jour, ou barre du jour
+    capturée avant la clôture) et refresh=True.
+    completed_only=True : retire la barre de la séance en cours.
     """
+    df = _load_ohlcv(ticker, start, refresh)
+    if df is not None and completed_only:
+        from ml import market_calendar as mcal
+        df = mcal.drop_incomplete(df, ticker)
+    return df
+
+
+def _load_ohlcv(ticker: str, start: str, refresh: bool) -> pd.DataFrame | None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     path = _cache_path(ticker)
 
@@ -90,6 +115,7 @@ def load_ohlcv(ticker: str, start: str = "2010-01-01",
         cached is not None
         and len(cached)
         and (datetime.now() - cached.index[-1].to_pydatetime()) < timedelta(days=1)
+        and not _holds_partial_bar(cached, path, ticker)
     )
     if cached is not None and (fresh_enough or not refresh):
         if pd.Timestamp(start) >= cached.index[0]:

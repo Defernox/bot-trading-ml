@@ -11,6 +11,17 @@ Fonctionnalités :
   - Gestion des manquants : forward-fill limité + flag de qualité
   - Détection d'anomalies par z-score sur les rendements journaliers
   - API unifiée quel que soit l'actif (actions, forex, macro)
+
+Règles de qualité (refonte 28/10/2026) :
+  - BARRES TERMINÉES UNIQUEMENT : fetch_ohlcv retire la barre de la séance en
+    cours (volume partiel, plus haut/bas provisoires) ; un cache écrit avant la
+    dernière clôture est rafraîchi (il pouvait contenir une barre partielle).
+  - MACRO À LA BONNE DATE : fetch_macro_features() indexe chaque valeur par son
+    instant de DISPONIBILITÉ (clôture du marché pour Yahoo, date de publication
+    pour FRED). Plus de valeur recopiée en silence quand une source prend du
+    retard : le retard est mesuré (attrs["health"]) et signalé.
+  - data_health() : séances manquantes d'une série → le bot s'abstient sur un
+    titre dont les cours ne sont pas à jour.
 """
 
 from __future__ import annotations
@@ -20,6 +31,7 @@ import logging
 import logging.handlers
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -28,7 +40,9 @@ import yaml
 import yfinance as yf
 from dotenv import load_dotenv
 
-load_dotenv()
+from ml import market_calendar as mcal
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 # ── Logging ────────────────────────────────────────────────────────────────────
 
@@ -94,13 +108,22 @@ class DataCache:
     def _meta_path(self, key: str) -> Path:
         return self.cache_dir / f"{key}.meta"
 
-    def is_fresh(self, identifier: str, ttl_hours: float) -> bool:
-        """True si le cache existe et n'a pas dépassé le TTL."""
+    def written_at(self, identifier: str) -> Optional[float]:
+        """Horodatage (epoch) d'écriture du cache, None si absent/illisible."""
         k = self._key(identifier)
         meta = self._meta_path(k)
         if not self._parquet_path(k).exists() or not meta.exists():
+            return None
+        try:
+            return float(meta.read_text())
+        except (ValueError, OSError):
+            return None
+
+    def is_fresh(self, identifier: str, ttl_hours: float) -> bool:
+        """True si le cache existe et n'a pas dépassé le TTL."""
+        written_at = self.written_at(identifier)
+        if written_at is None:
             return False
-        written_at = float(meta.read_text())
         age_hours = (time.time() - written_at) / 3600
         return age_hours < ttl_hours
 
@@ -220,11 +243,14 @@ def handle_missing(df: pd.DataFrame, max_ffill: int = 5) -> pd.DataFrame:
     return df
 
 
-def detect_anomalies(df: pd.DataFrame, zscore_threshold: float = 5.0) -> pd.DataFrame:
+def detect_anomalies(df: pd.DataFrame, zscore_threshold: float = 5.0,
+                     ticker: str = "", recent_bars: int = 5) -> pd.DataFrame:
     """
     Détecte les anomalies par z-score sur les rendements journaliers.
     Ajoute une colonne 'anomaly' (bool) et 'return_1d'.
-    Les anomalies sont loggées mais PAS supprimées (décision au caller).
+    Les anomalies sont marquées mais PAS supprimées (décision au caller).
+    Seules les anomalies RÉCENTES (recent_bars dernières barres) sont loggées :
+    l'historique était re-signalé à chaque téléchargement (1 300 alertes inutiles).
     """
     if df.empty or "close" not in df.columns:
         return df
@@ -247,11 +273,34 @@ def detect_anomalies(df: pd.DataFrame, zscore_threshold: float = 5.0) -> pd.Data
     zscores = (df["return_1d"] - mean) / std
     df["anomaly"] = zscores.abs() > zscore_threshold
 
-    n_anomalies = df["anomaly"].sum()
-    if n_anomalies > 0:
-        log.warning(f"  {n_anomalies} anomalie(s) détectée(s) (|z| > {zscore_threshold})")
+    recent = df["anomaly"].iloc[-recent_bars:]
+    if recent.any():
+        dates = ", ".join(str(d.date()) for d in recent.index[recent.to_numpy()])
+        log.warning(f"  {ticker or '?'} : variation anormale récente (|z| > "
+                    f"{zscore_threshold}) le {dates} — à vérifier (split, erreur de cours ?)")
 
     return df
+
+
+def data_health(ticker: str, df: Optional[pd.DataFrame],
+                now: Optional[datetime] = None) -> dict:
+    """
+    Fraîcheur d'une série quotidienne de cours.
+
+    Returns:
+        {"ticker", "last_bar" (YYYY-MM-DD|None), "expected" (dernière séance
+         terminée), "missing" (séances absentes), "stale_cache" (bool), "ok"}
+    """
+    expected = mcal.last_complete_session(ticker, now)
+    if df is None or df.empty:
+        return {"ticker": ticker, "last_bar": None, "expected": str(expected),
+                "missing": None, "stale_cache": False, "ok": False}
+    last = df.index[-1]
+    missing = mcal.missing_sessions(ticker, last, now)
+    stale_cache = bool(df.attrs.get("stale_cache", False))
+    return {"ticker": ticker, "last_bar": str(last.date()), "expected": str(expected),
+            "missing": missing, "stale_cache": stale_cache,
+            "ok": missing == 0 and not stale_cache}
 
 
 # ── DataPipeline ───────────────────────────────────────────────────────────────
@@ -277,12 +326,41 @@ class DataPipeline:
 
     # ── OHLCV (actions, ETF, Forex) ────────────────────────────────────────
 
+    def _cache_usable(self, cache_key: str, ticker: str, interval: str,
+                      now: Optional[datetime]) -> bool:
+        """Cache utilisable : dans le TTL ET (en quotidien) écrit APRÈS la dernière
+        clôture définitive — sinon il peut contenir une barre partielle ou manquer
+        la séance qui vient de se terminer."""
+        if not self.cache.is_fresh(cache_key, self.ttl):
+            return False
+        if interval != "1d":
+            return True
+        written = self.cache.written_at(cache_key)
+        if written is None:
+            return False
+        boundary = mcal.completion_boundary(ticker, now)
+        return datetime.fromtimestamp(written, timezone.utc) >= boundary
+
+    @staticmethod
+    def _finalize(df: pd.DataFrame, ticker: str, interval: str,
+                  completed_only: bool, now: Optional[datetime]) -> pd.DataFrame:
+        """Barres terminées uniquement (quotidien) — la barre du jour en cours n'a
+        rien à voir avec celles sur lesquelles le modèle a été entraîné."""
+        if df is None or df.empty or interval != "1d" or not completed_only:
+            return df
+        attrs = dict(df.attrs)
+        out = mcal.drop_incomplete(df, ticker, now)
+        out.attrs.update(attrs)
+        return out
+
     def fetch_ohlcv(
         self,
         ticker: str,
         period: str = "2y",
         interval: str = "1d",
         force_refresh: bool = False,
+        completed_only: bool = True,
+        now: Optional[datetime] = None,
     ) -> pd.DataFrame:
         """
         Télécharge les données OHLCV pour un ticker.
@@ -291,18 +369,22 @@ class DataPipeline:
             ticker   : symbole yfinance (ex: "NVDA", "MC.PA", "EURUSD=X")
             period   : "1y", "2y", "5y", etc.
             interval : "1d", "1h", "4h" (données intraday limitées à 60j)
-            force_refresh : ignorer le cache
+            force_refresh  : ignorer le cache
+            completed_only : (quotidien) retirer la barre de la séance en cours
+            now      : instant de référence (tests) — défaut maintenant
 
         Returns:
             DataFrame normalisé avec colonnes open/high/low/close/volume,
-            data_quality, return_1d, anomaly.
+            data_quality, return_1d, anomaly. attrs["stale_cache"]=True si le
+            téléchargement a échoué et qu'un cache périmé a été servi.
         """
         cache_key = f"ohlcv_{ticker}_{period}_{interval}"
 
-        if not force_refresh and self.cache.is_fresh(cache_key, self.ttl):
+        if not force_refresh and self._cache_usable(cache_key, ticker, interval, now):
             df = self.cache.read(cache_key)
-            log.debug(f"Cache hit : {ticker}")
-            return df
+            if df is not None:
+                log.debug(f"Cache hit : {ticker}")
+                return self._finalize(df, ticker, interval, completed_only, now)
 
         log.info(f"Téléchargement : {ticker} [{period} / {interval}]")
         try:
@@ -316,20 +398,22 @@ class DataPipeline:
             )
         except Exception as e:
             log.error(f"Erreur yfinance {ticker} : {e}")
-            # Retourner le cache périmé s'il existe
-            cached = self.cache.read(cache_key)
-            if cached is not None:
-                log.warning(f"  → utilisation du cache périmé pour {ticker}")
-                return cached
-            return pd.DataFrame()
+            raw = None
 
         if raw is None or raw.empty:
+            # Échec ou réponse vide : servir le cache périmé, MARQUÉ comme tel
+            # (data_health le signale → pas de décision sur des cours anciens).
+            cached = self.cache.read(cache_key)
+            if cached is not None:
+                log.warning(f"  {ticker} : téléchargement impossible → cache périmé servi")
+                cached.attrs["stale_cache"] = True
+                return self._finalize(cached, ticker, interval, completed_only, now)
             log.warning(f"  Aucune donnée pour {ticker}")
             return pd.DataFrame()
 
         df = normalize_ohlcv(raw, ticker)
         df = handle_missing(df)
-        df = detect_anomalies(df, self.zscore)
+        df = detect_anomalies(df, self.zscore, ticker=ticker)
 
         if df.empty:
             log.warning(f"  DataFrame vide après nettoyage : {ticker}")
@@ -337,7 +421,7 @@ class DataPipeline:
 
         self.cache.write(cache_key, df)
         log.info(f"  ✓ {ticker} — {len(df)} barres ({df.index[0].date()} → {df.index[-1].date()})")
-        return df
+        return self._finalize(df, ticker, interval, completed_only, now)
 
     def fetch_multiple(
         self,
@@ -345,12 +429,14 @@ class DataPipeline:
         period: str = "2y",
         interval: str = "1d",
         force_refresh: bool = False,
+        completed_only: bool = True,
+        now: Optional[datetime] = None,
     ) -> dict[str, pd.DataFrame]:
         """
         Télécharge plusieurs tickers en batch (plus rapide que ticker par ticker).
 
         Returns:
-            dict {ticker: DataFrame}
+            dict {ticker: DataFrame} (barres terminées uniquement en quotidien)
         """
         results: dict[str, pd.DataFrame] = {}
 
@@ -358,10 +444,10 @@ class DataPipeline:
         to_download = []
         for t in tickers:
             key = f"ohlcv_{t}_{period}_{interval}"
-            if not force_refresh and self.cache.is_fresh(key, self.ttl):
+            if not force_refresh and self._cache_usable(key, t, interval, now):
                 cached = self.cache.read(key)
                 if cached is not None:
-                    results[t] = cached
+                    results[t] = self._finalize(cached, t, interval, completed_only, now)
                     continue
             to_download.append(t)
 
@@ -393,19 +479,22 @@ class DataPipeline:
 
                     if not df.empty:
                         df = handle_missing(df)
-                        df = detect_anomalies(df, self.zscore)
+                        df = detect_anomalies(df, self.zscore, ticker=t)
                         self.cache.write(f"ohlcv_{t}_{period}_{interval}", df)
                         log.info(f"  ✓ {t} — {len(df)} barres")
+                        df = self._finalize(df, t, interval, completed_only, now)
                     else:
                         # Fallback ticker individuel
                         log.debug(f"  Fallback individuel pour {t}")
-                        df = self.fetch_ohlcv(t, period, interval, force_refresh=True)
+                        df = self.fetch_ohlcv(t, period, interval, force_refresh=True,
+                                              completed_only=completed_only, now=now)
 
                     results[t] = df
 
                 except Exception as e:
                     log.warning(f"  Erreur traitement {t} : {e} — fallback individuel")
-                    results[t] = self.fetch_ohlcv(t, period, interval, force_refresh=True)
+                    results[t] = self.fetch_ohlcv(t, period, interval, force_refresh=True,
+                                                  completed_only=completed_only, now=now)
 
         return results
 
@@ -506,6 +595,152 @@ class DataPipeline:
         self.cache.write(cache_key, df)
         log.info(f"  Macro FRED : {len(df)} lignes × {len(df.columns)} séries")
         return df
+
+    # ── Macro « point-in-time » (source unique du bot et du backtest) ──────
+
+    # Définition par défaut (surchargée par la section macro_features de config.yaml).
+    # source yahoo : cotation quotidienne, disponible à la clôture de son marché.
+    # source fred  : disponible `lag_sessions` séances NYSE après la date de l'observation.
+    DEFAULT_MACRO_FEATURES: dict = {
+        "vix":          {"source": "yahoo", "symbol": "^VIX"},
+        "dxy":          {"source": "yahoo", "symbol": "DX-Y.NYB"},
+        "spread_10y2y": {"source": "fred", "series": "T10Y2Y", "lag_sessions": 1},
+        "fedfunds":     {"source": "fred", "series": "DFF", "lag_sessions": 2},
+    }
+    # Séries dont on dérive le momentum 5 séances (calculé sur la série native)
+    MOMENTUM_FEATURES = {"vix": "vix_momentum_5d", "dxy": "dxy_momentum_5d"}
+    # Retard toléré (séances) avant de déclarer une série en retard
+    MACRO_MAX_MISSING = {"yahoo": 0, "fred": 2}
+
+    def _fred_series(self, sid: str, start_date: str,
+                     force_refresh: bool) -> Optional[pd.Series]:
+        """Une série FRED brute (sans recopie), cache par série."""
+        key = f"fred_series_{sid}_{start_date}"
+        if not force_refresh and self.cache.is_fresh(key, self.macro_ttl):
+            cached = self.cache.read(key)
+            if cached is not None and not cached.empty:
+                return cached.iloc[:, 0]
+        if not os.getenv("FRED_API_KEY", ""):
+            if not getattr(self, "_fred_warned", False):
+                log.warning("FRED_API_KEY absent — séries FRED indisponibles "
+                            "(clé gratuite : https://fred.stlouisfed.org/docs/api/api_key.html)")
+                self._fred_warned = True
+            return None
+        try:
+            s = self.fred.get_series(sid, observation_start=start_date).dropna()
+            s.index = pd.to_datetime(s.index)
+            s.name = sid
+            self.cache.write(key, s.to_frame())
+            time.sleep(0.3)   # rate limit FRED
+            return s
+        except Exception as e:
+            log.warning(f"  FRED {sid} indisponible : {e}")
+            cached = self.cache.read(key)
+            return cached.iloc[:, 0] if cached is not None and not cached.empty else None
+
+    def fetch_macro_features(
+        self,
+        start_date: str = "2008-01-01",
+        force_refresh: bool = False,
+        now: Optional[datetime] = None,
+    ) -> pd.DataFrame:
+        """
+        Features macro indexées par leur instant de DISPONIBILITÉ (UTC).
+
+        Chaque valeur n'apparaît qu'à partir du moment où elle était réellement
+        connue : clôture du marché pour ^VIX / DX-Y.NYB (Yahoo, mêmes barres
+        terminées que les actions), date d'observation + délai de publication pour
+        FRED. FeatureEngineer.merge_macro fait ensuite une jointure « dernière valeur
+        connue au moment de décider » — identique à l'entraînement et en live.
+
+        Returns:
+            DataFrame (index = available_at UTC, trié) avec les colonnes
+            vix, vix_momentum_5d, dxy, dxy_momentum_5d, spread_10y2y, fedfunds
+            (selon config). attrs["point_in_time"]=True ; attrs["health"] =
+            {feature: {source, last_obs, missing, stale}}.
+        """
+        specs = self.cfg.get("macro_features") or self.DEFAULT_MACRO_FEATURES
+        nyse = mcal.VENUES["XNYS"]
+        cols: dict[str, pd.Series] = {}
+        health: dict[str, dict] = {}
+
+        for name, spec in specs.items():
+            src = str(spec.get("source", "")).lower()
+            raw: Optional[pd.Series] = None
+            avail: list = []
+            try:
+                if src == "yahoo":
+                    sym = spec["symbol"]
+                    df = self.fetch_ohlcv(sym, period="max", force_refresh=force_refresh, now=now)
+                    if not df.empty:
+                        raw = df["close"].dropna()
+                        v = mcal.venue_for(sym)
+                        avail = [mcal.session_close(v, d.date()) + mcal.SETTLE_BUFFER
+                                 for d in raw.index]
+                        last = raw.index[-1]
+                        missing = mcal.missing_sessions(sym, last, now)
+                        label = f"yahoo:{sym}"
+                elif src == "fred":
+                    sid = spec["series"]
+                    lag = int(spec.get("lag_sessions", 1))
+                    raw = self._fred_series(sid, start_date, force_refresh)
+                    if raw is not None and not raw.empty:
+                        avail = [mcal.session_close(nyse, mcal.add_sessions(nyse, d.date(), lag))
+                                 + mcal.SETTLE_BUFFER for d in raw.index]
+                        last = raw.index[-1]
+                        missing = self._fred_missing(last.date(), lag, now)
+                        label = f"fred:{sid}"
+                else:
+                    log.warning(f"  macro {name} : source inconnue '{src}'")
+            except Exception as e:
+                log.warning(f"  macro {name} indisponible : {e}")
+                raw = None
+
+            if raw is None or raw.empty:
+                health[name] = {"source": src, "last_obs": None, "missing": None,
+                                "stale": True}
+                continue
+
+            s = pd.Series(raw.to_numpy(dtype=float),
+                          index=pd.DatetimeIndex(avail, name="available_at"))
+            s = s[~s.index.duplicated(keep="last")].sort_index()
+            cols[name] = s
+            if name in self.MOMENTUM_FEATURES:
+                cols[self.MOMENTUM_FEATURES[name]] = s.pct_change(5)
+            tol = int(spec.get("max_missing", self.MACRO_MAX_MISSING.get(src, 1)))
+            health[name] = {"source": label, "last_obs": str(last.date()),
+                            "missing": int(missing), "stale": missing > tol}
+
+        if not cols:
+            out = pd.DataFrame()
+        else:
+            # Union des instants de disponibilité + « dernière valeur connue » :
+            # sémantique as-of exacte (aucune limite arbitraire de recopie).
+            out = pd.concat(cols, axis=1, sort=True).ffill()
+        out.attrs["point_in_time"] = True
+        out.attrs["health"] = health
+        stale = [f"{k} ({h['source']}, dernière obs {h['last_obs']}, "
+                 f"{h['missing']} séance(s) manquante(s))"
+                 for k, h in health.items() if h.get("stale")]
+        if stale:
+            log.warning("  Macro EN RETARD : " + " ; ".join(stale))
+        return out
+
+    @staticmethod
+    def _fred_missing(last_obs, lag: int, now: Optional[datetime]) -> int:
+        """Séances NYSE manquantes entre la dernière observation FRED reçue et la
+        plus récente qui DEVRAIT être publiée (compte tenu du délai `lag`)."""
+        nyse = mcal.VENUES["XNYS"]
+        now_utc = now or datetime.now(timezone.utc)
+        expected = mcal.last_complete_session("SPY", now_utc)
+        while (mcal.session_close(nyse, mcal.add_sessions(nyse, expected, lag))
+               + mcal.SETTLE_BUFFER) > now_utc:
+            expected = mcal.previous_session(nyse, expected)
+        n, d = 0, last_obs
+        while d < expected and n <= 400:
+            d = mcal.next_session(nyse, d)
+            n += 1
+        return n
 
     # ── Univers complet ────────────────────────────────────────────────────
 

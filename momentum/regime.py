@@ -74,7 +74,9 @@ def compute_regime_series(index_close: pd.Series, vix_close: pd.Series,
             else:
                 streak_regime, streak = raw, 1
             if streak >= hyst:
-                log.info(
+                # DEBUG : c'est l'HISTORIQUE (recalculé à chaque appel) — en INFO il
+                # remplissait 31 % du journal du bot ML (44 938 lignes).
+                log.debug(
                     f"Régime {current} → {raw} confirmé le {date.date()} "
                     f"(close={row['close']:.0f} sma50={row['sma50']:.0f} "
                     f"sma200={row['sma200']:.0f} vix={row['vix']:.1f})"
@@ -87,12 +89,17 @@ def compute_regime_series(index_close: pd.Series, vix_close: pd.Series,
     return df[["close", "vix", "sma50", "sma200", "raw", "regime", "exposure_cap"]]
 
 
-def current_regime(cfg: dict, start: str = "2018-01-01") -> dict:
-    """Régime confirmé du jour (mode paper). Données indisponibles → RISK_OFF."""
+def current_regime(cfg: dict, start: str = "2018-01-01",
+                   completed_only: bool = False) -> dict:
+    """Régime confirmé du jour (mode paper). Données indisponibles → RISK_OFF.
+    completed_only=True : barres de séance TERMINÉES uniquement (bot ML, qui
+    décide en séance sur la clôture de la veille, comme son backtest)."""
     from momentum.data_loader import load_ohlcv
 
-    idx = load_ohlcv(get(cfg, "regime.index_symbol", "^GSPC"), start=start)
-    vix = load_ohlcv(get(cfg, "regime.vix_symbol", "^VIX"), start=start)
+    idx = load_ohlcv(get(cfg, "regime.index_symbol", "^GSPC"), start=start,
+                     completed_only=completed_only)
+    vix = load_ohlcv(get(cfg, "regime.vix_symbol", "^VIX"), start=start,
+                     completed_only=completed_only)
     if idx is None or vix is None:
         log.warning("Données régime indisponibles → RISK_OFF par prudence")
         return {"regime": RISK_OFF, "exposure_cap": 0.25, "vix": None}

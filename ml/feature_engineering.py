@@ -202,27 +202,70 @@ class FeatureEngineer:
 
     # ── Données macro ──────────────────────────────────────────────────────
 
+    MACRO_COLS = ["spread_10y2y", "vix", "vix_momentum_5d", "fedfunds", "dxy_momentum_5d"]
+
+    @staticmethod
+    def _is_point_in_time(macro: pd.DataFrame) -> bool:
+        """Format de DataPipeline.fetch_macro_features (colonnes = features, index =
+        instant de disponibilité) — par opposition à l'ancien format FRED brut."""
+        return bool(macro.attrs.get("point_in_time")) or (
+            "vix" in macro.columns and "VIXCLS" not in macro.columns)
+
+    def _merge_point_in_time(self, df: pd.DataFrame, macro: pd.DataFrame,
+                             ticker: Optional[str]) -> pd.DataFrame:
+        """Pour chaque barre : dernière valeur macro DISPONIBLE au moment de décider
+        (ouverture de la séance suivante du titre). Même règle à l'entraînement et
+        en live → plus d'écart entre ce que le modèle apprend et ce qu'il voit."""
+        from ml import market_calendar as mcal
+
+        result = df.copy()
+        sym = ticker or "SPY"
+        decide = pd.DatetimeIndex(
+            [mcal.decision_time(sym, d.date()) for d in result.index])
+        right = macro.sort_index()
+        right.index = pd.DatetimeIndex(right.index).tz_convert("UTC") \
+            if right.index.tz is not None else pd.DatetimeIndex(right.index).tz_localize("UTC")
+        pos = right.index.searchsorted(decide, side="right") - 1
+        for col in self.MACRO_COLS:
+            if col in right.columns:
+                vals = right[col].to_numpy(dtype=float)
+                result[col] = np.where(pos >= 0, vals[np.clip(pos, 0, None)], np.nan)
+            else:
+                result[col] = np.nan
+        return result
+
     def merge_macro(
         self,
         df: pd.DataFrame,
         macro: pd.DataFrame,
+        ticker: Optional[str] = None,
     ) -> pd.DataFrame:
         """
-        Fusionne les features macro FRED avec le DataFrame ticker.
-        Aligne sur l'index du DataFrame (forward-fill des données hebdo/mensuel).
+        Fusionne les features macro avec le DataFrame ticker.
+
+        Deux formats acceptés :
+          - point-in-time (DataPipeline.fetch_macro_features) : jointure sur
+            l'instant de disponibilité → format du bot et du backtest ;
+          - FRED brut (DataPipeline.fetch_macro, ancien) : reindex + ffill sur la
+            date — conservé tel quel pour la reproductibilité du rejeu figé
+            (rejeu_memoire/), à NE PLUS utiliser ailleurs (retards de publication
+            masqués, voir CONTEXT.md 28/10/2026).
 
         Args:
-            df    : DataFrame avec features techniques
-            macro : DataFrame retourné par DataPipeline.fetch_macro()
+            df     : DataFrame avec features techniques
+            macro  : DataFrame macro (l'un des deux formats)
+            ticker : symbole (place de cotation → instant de décision) ; défaut US
 
         Returns:
             DataFrame enrichi avec les colonnes macro.
         """
         if macro is None or macro.empty:
-            for col in ["spread_10y2y", "vix", "vix_momentum_5d",
-                        "fedfunds", "dxy_momentum_5d"]:
+            for col in self.MACRO_COLS:
                 df[col] = np.nan
             return df
+
+        if self._is_point_in_time(macro):
+            return self._merge_point_in_time(df, macro, ticker)
 
         result = df.copy()
 
@@ -283,8 +326,9 @@ class FeatureEngineer:
         Returns:
             DataFrame avec colonnes 'forward_return' et 'y'.
         """
-        n = forward_days or self.forward_days
-        t = threshold    or self.signal_threshold
+        # `is None` et non `or` : un seuil explicite de 0.0 doit être respecté
+        n = self.forward_days if forward_days is None else forward_days
+        t = self.signal_threshold if threshold is None else threshold
 
         result = df.copy()
         # Rendement futur calculé sur la clôture (sans lookahead)
@@ -306,15 +350,17 @@ class FeatureEngineer:
         macro: Optional[pd.DataFrame] = None,
         forward_days: int = 5,
         threshold: float = 0.01,
+        ticker: Optional[str] = None,
     ) -> tuple[pd.DataFrame, pd.Series]:
         """
         Pipeline complet : OHLCV → features techniques + macro + cible.
 
         Args:
             df           : DataFrame OHLCV normalisé (de data_pipeline)
-            macro        : DataFrame macro FRED (optionnel)
+            macro        : DataFrame macro (fetch_macro_features ; optionnel)
             forward_days : horizon de prédiction
             threshold    : seuil de rendement positif
+            ticker       : symbole (instant de décision pour la macro)
 
         Returns:
             (X, y) prêts pour l'entraînement :
@@ -328,12 +374,7 @@ class FeatureEngineer:
         feat = self.compute_technical(df)
 
         # 2. Features macro
-        if macro is not None and not macro.empty:
-            feat = self.merge_macro(feat, macro)
-        else:
-            for col in ["spread_10y2y", "vix", "vix_momentum_5d",
-                        "fedfunds", "dxy_momentum_5d"]:
-                feat[col] = np.nan
+        feat = self.merge_macro(feat, macro, ticker=ticker)
 
         # 3. Cible
         feat = self.compute_target(feat, forward_days, threshold)
@@ -367,6 +408,43 @@ class FeatureEngineer:
             f"signal=1 : {y.mean():.1%}"
         )
         return X, y
+
+    # ── Ligne de prédiction live (dernière séance) ────────────────────────
+
+    def latest_features(
+        self,
+        df: pd.DataFrame,
+        macro: Optional[pd.DataFrame] = None,
+        fill_values: Optional[pd.Series] = None,
+        ticker: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """
+        Indicateurs de la DERNIÈRE séance disponible, pour la prédiction live.
+
+        ⚠️  Ne jamais prédire sur build_feature_matrix(...).iloc[-1] : cette matrice
+           retire les forward_days dernières lignes (cible inconnue), sa dernière
+           ligne a donc forward_days séances de retard (bug corrigé le 28/10/2026).
+
+        Args:
+            df          : DataFrame OHLCV normalisé (barres terminées)
+            macro       : DataFrame macro (fetch_macro_features ; optionnel)
+            fill_values : remplacement des NaN (ex. médianes de la matrice
+                          d'entraînement) ; à défaut, médianes de l'historique fourni
+            ticker      : symbole (instant de décision pour la macro)
+
+        Returns:
+            DataFrame d'une ligne (index = dernière date), mêmes colonnes que X.
+        """
+        if df.empty or "close" not in df.columns:
+            return pd.DataFrame()
+
+        feat = self.compute_technical(df)
+        feat = self.merge_macro(feat, macro, ticker=ticker)
+
+        cols = [c for c in self.FEATURE_COLS if c in feat.columns]
+        X = feat[cols]
+        fill = fill_values if fill_values is not None else X.median(numeric_only=True)
+        return X.iloc[[-1]].fillna(fill).fillna(0)
 
     # ── Utilitaire ────────────────────────────────────────────────────────
 

@@ -227,7 +227,14 @@ class MLModel:
             f"{X_arr.shape[0]} échantillons × {X_arr.shape[1]} features | "
             f"signal=1 : {y_arr.mean():.1%}"
         )
-        self.pipeline.fit(X_arr, y_arr)
+        import warnings
+        with warnings.catch_warnings():
+            # Colonnes constantes attendues (ex. volume absent sur le forex) :
+            # SelectKBest les écarte, inutile de polluer la console à chaque fit.
+            warnings.filterwarnings("ignore", message=".*are constant.*", category=UserWarning)
+            warnings.filterwarnings("ignore", message="invalid value encountered in divide",
+                                    category=RuntimeWarning)
+            self.pipeline.fit(X_arr, y_arr)
         self._trained = True
         log.info("  ✓ Modèle entraîné")
         return self

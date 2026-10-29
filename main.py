@@ -41,6 +41,9 @@ from alert_dedup       import already_sent, mark_sent
 from discord_alert     import send_alerts
 from trading_engine    import auto_execute, is_auto_trade_enabled
 
+# Système de trading à règles : retiré (seul le bot ML trade). Voir la boucle.
+RULES_TRADING_ENABLED = False
+
 # Intervalles pilotés par le dashboard (page Config → user_config.json) :
 #   slow_interval = délai min entre deux vérifs techniques/insiders (défaut 60 min)
 #   fast_interval = pause entre deux passages complets (défaut : quasi-continu, 2 s)
@@ -403,8 +406,12 @@ def main():
             threading.Thread(target=_run_ml_calibration_bg, daemon=True,
                              name="ml-calibration").start()
 
-        # ── Trading automatique ───────────────────────────────
-        if all_alerts and is_auto_trade_enabled():
+        # ── Trading automatique (système à RÈGLES — retiré) ───
+        # Seul le bot ML trade (CONTEXT.md). auto_trade.json était resté à
+        # enabled=true depuis le 10/06 : ce système achetait encore (TSLA, RTX)
+        # sur le même compte, sans stop géré. Coupé dans le code : réactiver
+        # demande de passer RULES_TRADING_ENABLED à True EN CONNAISSANCE DE CAUSE.
+        if RULES_TRADING_ENABLED and all_alerts and is_auto_trade_enabled():
             try:
                 trades = auto_execute(all_alerts)
                 if trades:

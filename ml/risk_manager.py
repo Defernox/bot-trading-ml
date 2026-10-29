@@ -194,6 +194,19 @@ class RiskManager:
         """
         # 1. Kelly → fraction du capital
         k_f = self.kelly_f(win_prob)
+        # Capital nul ou négatif (cash à découvert, compte illisible) : AUCUN
+        # ordre. Avant, le sizing produisait des notionnels négatifs (« Cash
+        # insuffisant : $-2 300 > $-4 100 » ×54 dans les logs).
+        capital = float(capital or 0.0)
+        if capital <= 0 or entry_price <= 0:
+            stop_price = self.stop_loss_price(max(entry_price, 0.0001), asset_type, atr)
+            return PositionOrder(
+                ticker=ticker, side=side, notional=0.0, qty=0,
+                entry_price=entry_price, stop_loss=stop_price,
+                take_profit=self.take_profit_price(max(entry_price, 0.0001), stop_price),
+                risk_amount=0.0, risk_pct=0.0, kelly_f=k_f,
+                approved=False, reject_reason="capital de sizing nul ou négatif",
+            )
 
         # 2. Stops (ATR pour le forex si disponible)
         stop_price = self.stop_loss_price(entry_price, asset_type, atr)
@@ -225,9 +238,13 @@ class RiskManager:
             risk_amount = risk_per_unit * units
         else:
             # ── Actions / ETF : notional = fraction Kelly du capital ──
-            notional = capital * max(k_f, self.max_risk_per_trade * 0.5)
-            notional = min(notional, capital * self.max_risk_per_trade * 3)   # plafond dur
-            qty      = max(1, int(notional / entry_price))
+            target   = capital * max(k_f, self.max_risk_per_trade * 0.5)
+            target   = min(target, capital * self.max_risk_per_trade * 3)   # plafond dur
+            # Quantité entière SANS plancher à 1 : un budget trop petit donne qty=0
+            # (l'ordre est alors écarté) au lieu d'acheter 1 titre hors budget.
+            qty      = int(target / entry_price)
+            # Notionnel = ce qui sera RÉELLEMENT engagé (qty entière × prix)
+            notional = qty * entry_price
             risk_amount = (entry_price - stop_price) * qty
 
         risk_pct = risk_amount / capital if capital > 0 else 0.0
@@ -415,14 +432,60 @@ class RiskManager:
 
     # ── Vérification des stops existants ──────────────────────────────────
 
+    def check_exits(
+        self,
+        book: dict[str, dict],
+        current_prices: dict[str, float],
+        today,
+        params=None,
+    ) -> list[dict]:
+        """
+        Sorties des positions du REGISTRE ML (et d'elles seules) : stop, objectif,
+        ou durée de détention max — mêmes règles que le backtest (ml.strategy).
+        Filet de sécurité derrière les ordres stop/objectif posés chez le broker.
+
+        Args:
+            book           : {ticker: entrée du registre (entry_price, stop, take,
+                              entry_date, qty, broker)}
+            current_prices : {ticker: dernier prix}
+            today          : date du jour (date ou datetime)
+            params         : StrategyParams (défaut : config)
+
+        Returns:
+            [{ticker, type ("stop_loss"|"take_profit"|"time"), current_price,
+              entry_price, pnl_pct, qty, broker}]
+        """
+        from ml import strategy as strat
+        p = params or strat.load_params()
+        out = []
+        for ticker, e in book.items():
+            price = current_prices.get(ticker)
+            entry = float(e.get("entry_price") or 0)
+            if not price or entry <= 0:
+                continue
+            stop = float(e.get("stop") or 0) or self.stop_loss_price(entry)
+            take = float(e.get("take") or 0) or self.take_profit_price(entry, stop)
+            reason = strat.exit_reason(stop=stop, take=take,
+                                       entry_date=e.get("entry_date") or today,
+                                       today=today, low=price, high=price, p=p)
+            if reason:
+                out.append({
+                    "ticker": ticker, "type": reason, "current_price": price,
+                    "entry_price": entry, "avg_entry": entry,
+                    "pnl_pct": (price - entry) / entry,
+                    "qty": e.get("qty"), "broker": e.get("broker"),
+                    "reason": f"{reason} : {(price - entry) / entry:+.2%}",
+                })
+        return out
+
     def check_stop_hits(
         self,
         positions: list[dict],
         current_prices: dict[str, float],
     ) -> list[dict]:
         """
-        Vérifie si des positions ont atteint leur stop-loss.
-        (Complément aux stops automatiques du broker pour les cas edge.)
+        Vérifie si des positions ont atteint leur stop-loss (ancienne API, sans
+        registre — conservée pour compatibilité ; le bot utilise check_exits).
 
         Returns:
             Liste de {ticker, reason, current_price, stop_price} à clôturer.

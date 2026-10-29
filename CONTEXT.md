@@ -227,17 +227,69 @@ data/  alerts.db · ml_signals.json · portfolio_snapshots.json · whale_holding
 tests/  (252 tests)
 ```
 
+## Refonte du 28/10/2026 — données fiables + live = backtest (LIRE AVANT DE TOUCHER AU BOT ML)
+Principe : **changer la stratégie = `ml/strategy.py` + section `strategy:` de config.yaml**.
+Données, exécution, brokers, journaux = plomberie, à ne plus toucher pour une idée de stratégie.
+- **`ml/strategy.py`** (NOUVEAU) : seuil d'entrée (min_probability + bonus de régime), taille
+  (fraction Kelly du CAPITAL du compte × régime), budget (cash − 10 % du capital), sortie
+  (stop / objectif / `max_hold_days` = 20 j calendaires), coupe-circuit DD 15 %. Appelé par
+  `ml_bot.py` ET `ml/backtest.py` (avant : constantes dupliquées et règles différentes).
+- **`ml/market_calendar.py`** (NOUVEAU, sans dépendance) : séances NYSE/Euronext/forex + fériés.
+  `last_complete_session`, `drop_incomplete`, `missing_sessions`, `decision_time` (= ouverture
+  suivante), `is_open`.
+- **Barres TERMINÉES uniquement** : `fetch_ohlcv(..., completed_only=True)` par défaut ; cache
+  re-téléchargé s'il a été écrit avant la dernière clôture (+20 min). Le modèle ne voit plus la
+  barre du jour en cours (volume partiel). `momentum.data_loader` : cache « barre capturée en
+  séance » invalidé ; `current_regime(completed_only=True)` pour le bot ML.
+- **Macro point-in-time** : `DataPipeline.fetch_macro_features()` (section `macro_features:` de
+  config.yaml). VIX = `^VIX` et dollar = `DX-Y.NYB` (Yahoo, mêmes barres que les actions) ; taux
+  FRED `T10Y2Y` (lag 1 séance) et `DFF` (lag 2, quotidien — remplace FEDFUNDS mensuel). Index =
+  instant de DISPONIBILITÉ ; `merge_macro(..., ticker=)` prend la dernière valeur connue à
+  l'instant de décision. `attrs["health"]` mesure le retard → alerte SYSTEME 1×/jour.
+  ⚠️ `fetch_macro()` (ancien, FRED brut + `ffill(limit=30)`) n'est gardé QUE pour le rejeu figé
+  `rejeu_memoire/` (reproductibilité du mémoire) — ne plus l'utiliser.
+  Constat : VIXCLS FRED figé à 14,21 du 22 au 28/09 (réel 15,18→16,07) puis comblé après coup
+  → entraînement sur vraies valeurs, décisions live sur valeurs figées. FEDFUNDS/CPI devenaient
+  NaN ~30 lignes après leur date (→ médiane d'entraînement en live). DTWEXBGS : 3-7 j de retard.
+- **Fraîcheur des cours** : `data_health()` ; un titre avec une séance manquante ou un cache
+  périmé n'est PAS tradé (log + alerte SYSTEME 1×/jour).
+- **Registre des positions ML** `data/ml_positions.json` (`ml/positions_book.py`) : le compte
+  Alpaca est partagé (ML, DCA, allocateur) → le bot ne gère (stops, sorties, protections) QUE
+  ses positions. Bootstrap au 1er démarrage depuis `logs/ml_trades.json` (achats réels) → au
+  28/10 : MSFT, GOOGL, ASML (27/07). Réconcilié à chaque cycle (fermeture côté broker détectée).
+  Clôture limitée à la quantité ML (`close_position(qty=)`).
+- **Exécution** : bracket Alpaca en **GTC** (avant `day` → stop/objectif EXPIRAIENT le soir du
+  jour d'achat : MSFT/GOOGL/ASML sans protection depuis juillet, MSFT +35 % au-delà de son
+  objectif +16 %) ; jambes IBKR `tif=GTC` ; `ensure_protection()` repose stop+objectif (OCO)
+  si absents ; `client_order_id` « ml-entry-… » ; IBKR : annulation des jambes avant clôture,
+  reconnexion espacée (5→30 min), contrat introuvable mémorisé pour la journée.
+- **Risque** : drawdown réel (courbe pontée du tracker → `current_drawdown()`) → coupe-circuit
+  actif (avant : toujours 0) ; `approve()` reçoit le registre + matrice de prix 120 séances →
+  contrôle de corrélation 0,70 ACTIF (comme déclaré en config) ; plus de notionnel négatif
+  (cash à découvert) ni de « qty forcée à 1 » ; notionnel = qty × prix réellement engagé.
+- **Modèles** : âge = vraie date d'entraînement (méta `saved_at`), plus l'heure de chargement ;
+  modèle aux colonnes différentes → ré-entraîné. Seuil interne du modèle ignoré (un seul seuil).
+- **Bruit** : alertes signal 1×/titre/séance (avant : chaque cycle), dérive d'allocation 1×/jour,
+  anomalies z-score seulement récentes, historique des régimes momentum en DEBUG (31 % du log).
+- **Système à règles** : `main.py` `RULES_TRADING_ENABLED = False` + `auto_trade.json` remis à
+  false (il était resté à true depuis le 10/06 et achetait encore : TSLA, RTX = orphelins).
+- **Changements de comportement assumés** (alignement sur le backtest/la config) : stress = seuil
+  70 % (65 % + 5) au lieu de 65 % ; taille sur le capital (≈ 6 k$/ordre Alpaca au lieu de ~2 k$) ;
+  sortie à 20 j ; ≤ 12 positions ; corrélation ≤ 0,70 ; décisions sur la clôture de la veille.
+- Tests : `test_data_quality.py` (41) + `test_strategy_live.py` (31).
+
 ## Trading — état actuel
 - **Seul trader = bot ML** (ml_bot.py). Le système à règles (trading_engine.auto_execute) est
-  DÉSACTIVÉ (`auto_trade.json` enabled=false). ⚠️ Le toggle "auto-trading" du dashboard réactive
-  les RÈGLES (pas le ML) — laisser OFF.
+  COUPÉ dans main.py (`RULES_TRADING_ENABLED = False`, 28/10/2026) en plus de `auto_trade.json`.
 - **Routage** (execution_engine) : US (pas de suffixe) → Alpaca ; EU (.PA/.AS…) + forex (=X) → IBKR.
 - **Flags ml_bot** : `TRADE_IBKR=True` (EU validé live), `TRADE_FOREX=False` (forex rejeté par IBKR,
   voir + bas). Forex activable sans redémarrage via `data/forex_enabled.flag` (→ `_forex_allowed()`).
-- **Garde-fous** : `MAX_ORDERS_PER_CYCLE=3`, `MIN_CASH_RESERVE=10%`, cash décrémenté par broker
-  et par cycle ; dedup sur positions + ordres en attente ; heures de marché vérifiées avant ordre/clôture.
+- **Garde-fous** : section `strategy:` de config.yaml (max_orders_per_cycle 3, réserve 10 % du
+  capital, ≤ 12 positions, notionnel min 200 $) ; budget décrémenté par broker et par cycle ;
+  dedup sur positions (tout propriétaire) + ordres en attente + registre ML ; heures de marché
+  vérifiées avant ordre/clôture.
 - **Compta multi-compte unifiée** : capital total = Alpaca equity + IBKR NetLiquidation ; sizing
-  par broker (ordre US → cash Alpaca, ordre EU → cash IBKR $1M). Ex. position EU ~$54k (pas $5k).
+  par broker sur le CAPITAL du compte (ordre US → Alpaca, ordre EU → IBKR ~1 M$).
 
 ## Multi-broker IBKR (ib_insync) — points clés
 - **Python 3.14** : créer une boucle asyncio AVANT d'importer ib_insync (eventkit get_event_loop).
@@ -522,6 +574,7 @@ et vendait tout actif hors cible à chaque rééquilibrage (conflit inter-strat�
 - Séries FRED : peuvent avoir des trous (oct. 2025) → YoY par date, pas par index ; NAPM n'existe plus
 
 ## Bugs corrigés (référence)
+- **28/10/2026 — décalage de 5 séances des prédictions live** : ml_bot prédisait sur `build_feature_matrix(...).iloc[-1]`, matrice dont les 5 dernières lignes (cible inconnue) sont retirées → décisions prises avec les indicateurs de J-5. Corrigé par `FeatureEngineer.latest_features()` (dernière séance) ; ATR forex idem. Détecté par le rejeu juillet-septembre (rejeu_memoire/) : rendement 4,5 % corrigé contre 1,0 % avec le bug.
 - WalkForward.split `or train_end > n` ; approve() attend `{ticker:{market_value}}` ; mode "observation"
 - check_stop_hits `avg_entry_price` ; ml_model `MODELS_DIR`/`mean_precision` ; ExecutionEngine() sans arg
 - ml_bot size_position `entry_price=` ; data_pipeline MultiIndex tuple[1]==ticker + casse préservée

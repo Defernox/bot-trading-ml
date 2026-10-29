@@ -3,7 +3,7 @@
 [tool.ruff]
 line-length = 110
 target-version = "py313"          # 3.14 pas encore reconnu par ruff
-exclude = ["venv", "data", "logs", "models", "__pycache__"]
+exclude = ["venv", "data", "logs", "models", "__pycache__", "rejeu_memoire"]
 
 [tool.ruff.lint]
 # Conservateur : erreurs réelles d'abord (pas de réécriture cosmétique massive)

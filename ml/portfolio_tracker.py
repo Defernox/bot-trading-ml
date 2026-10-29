@@ -337,6 +337,22 @@ class PortfolioTracker:
             "pockets":         pocket_data,
         }
 
+    def equity_curve(self) -> pd.Series:
+        """Courbe de valeur RECONSTITUÉE (base 1) à partir des rendements
+        quotidiens pontés — insensible aux connexions/déconnexions de broker."""
+        rets = self._returns_series()
+        return (1.0 + pd.concat([pd.Series([0.0]), rets], ignore_index=True)).cumprod()
+
+    def current_drawdown(self) -> float:
+        """Drawdown courant (≤ 0) : écart entre la dernière valeur et le plus haut.
+        Alimente le coupe-circuit du bot ML (avant le 28/10 il était toujours 0 :
+        aucun historique n'était transmis au gestionnaire de risque)."""
+        curve = self.equity_curve()
+        if len(curve) < 2:
+            return 0.0
+        peak = float(curve.max())
+        return float(curve.iloc[-1] / peak - 1.0) if peak > 0 else 0.0
+
     def _returns_series(self) -> pd.Series:
         if len(self.snapshots) < 2:
             return pd.Series(dtype=float)

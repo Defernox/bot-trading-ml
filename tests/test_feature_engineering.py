@@ -233,6 +233,31 @@ class TestBuildFeatureMatrix:
         assert actual.issubset(defined), f"Colonnes inattendues : {actual - defined}"
 
 
+# ── Tests latest_features (prédiction live) ───────────────────────────────────
+
+class TestLatestFeatures:
+    def test_last_row_is_last_date(self, fe, ohlcv, macro):
+        """La ligne de prédiction date de la DERNIÈRE séance, pas de 5 séances plus
+        tôt comme la dernière ligne de build_feature_matrix (bug du 28/10/2026)."""
+        X, _ = fe.build_feature_matrix(ohlcv, macro=macro)
+        live = fe.latest_features(ohlcv, macro=macro, fill_values=X.median())
+        assert len(live) == 1
+        assert live.index[-1] == ohlcv.index[-1]
+        assert X.index[-1] < live.index[-1]
+        assert list(live.columns) == list(X.columns)
+        assert live.isna().sum().sum() == 0
+
+    def test_same_values_as_matrix_on_common_date(self, fe, ohlcv, macro):
+        """À date égale, mêmes indicateurs que la matrice d'entraînement."""
+        X, _ = fe.build_feature_matrix(ohlcv, macro=macro)
+        d = X.index[-1]
+        live = fe.latest_features(ohlcv.loc[:d], macro=macro, fill_values=X.median())
+        np.testing.assert_allclose(live.iloc[0].values, X.loc[d].values, rtol=1e-9)
+
+    def test_empty_df_returns_empty(self, fe):
+        assert fe.latest_features(pd.DataFrame()).empty
+
+
 # ── Tests feature_names ────────────────────────────────────────────────────────
 
 class TestFeatureNames:

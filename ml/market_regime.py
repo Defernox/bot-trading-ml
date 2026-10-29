@@ -106,7 +106,8 @@ def _trend_regime() -> Optional[dict]:
     try:
         from momentum.cfg import load_config as _mom_cfg
         from momentum.regime import current_regime
-        reg = current_regime(_mom_cfg())
+        # Barres TERMINÉES : le bot décide en séance sur la clôture de la veille
+        reg = current_regime(_mom_cfg(), completed_only=True)
         if reg.get("regime") not in _TREND_MAP:
             return None
         _trend_cache.update(value=reg, ts=now)

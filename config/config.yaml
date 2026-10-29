@@ -33,10 +33,30 @@ risk:
 
 # ── Modèle ML ───────────────────────────────────────────────
 model:
-  signal_threshold:     0.65    # probabilité min pour signal valide
   train_window_days:    504     # 2 ans d'entraînement
   walk_forward_folds:   12      # folds de validation
-  retrain_frequency:    weekly  # fréquence de ré-entraînement
+  # (seuil de proba et fréquence de ré-entraînement : section strategy)
+
+# ── STRATÉGIE ML — source UNIQUE (ml_bot.py en live ET ml/backtest.py) ──
+# Changer la stratégie = modifier cette section et/ou ml/strategy.py.
+# Le reste du projet (données, exécution, brokers, journaux) n'a pas à bouger.
+strategy:
+  forward_days:         5       # horizon de la cible (séances)
+  target_threshold:     0.01    # cible : rendement > +1 % à l'horizon
+  history_period:       "2y"    # historique servant à entraîner / calculer
+  retrain_interval_h:   24      # âge max d'un modèle avant ré-entraînement
+  min_probability:      0.65    # proba minimale pour entrer (régime normal ;
+                                #   + stress_prob_bonus en régime stress)
+  max_positions:        12      # positions ML simultanées max
+  max_orders_per_cycle: 3       # anti-rafale (live : par cycle ; backtest : par jour)
+  min_cash_reserve:     0.10    # cash gardé, en fraction du capital du compte
+  min_order_notional:   200     # ordre plus petit (en $) → non passé
+  max_hold_days:        20      # sortie au bout de 20 jours calendaires
+  max_drawdown_stop:    0.15    # coupe-circuit : aucune entrée si drawdown ≥ 15 %
+
+# ── Exploitation du bot (plomberie, pas la stratégie) ───────
+bot:
+  scan_interval_sec:    300     # pause entre deux cycles
 
 # ── Univers de trading ──────────────────────────────────────
 universes:
@@ -106,7 +126,20 @@ dca:
   stress_factor:    0.5     # demi-tranche en régime stress (accumulation prudente)
   min_days_between: 3       # espacement min (jours) entre 2 tranches — plus quotidien
 
-# ── Données macro FRED ──────────────────────────────────────
+# ── Features macro du modèle (refonte 28/10/2026) ───────────
+# Chaque valeur n'est utilisée qu'à partir du moment où elle était RÉELLEMENT
+# connue (même règle à l'entraînement et en live). VIX et dollar viennent des
+# cotations Yahoo (disponibles à la clôture, comme les actions) : la série VIXCLS
+# de FRED a pris jusqu'à 1 semaine de retard (14,21 figé du 22 au 28/09 alors que
+# le VIX réel montait à 16,07). FRED reste la source des taux, avec leur délai
+# de publication (lag_sessions = séances NYSE après la date de l'observation).
+macro_features:
+  vix:          {source: yahoo, symbol: "^VIX"}
+  dxy:          {source: yahoo, symbol: "DX-Y.NYB"}      # indice dollar ICE
+  spread_10y2y: {source: fred,  series: "T10Y2Y", lag_sessions: 1}
+  fedfunds:     {source: fred,  series: "DFF",    lag_sessions: 2}   # quotidien (FEDFUNDS est mensuel)
+
+# ── Données macro FRED (ancien chargeur fetch_macro — rejeu figé uniquement) ──
 fred_series:
   DGS10:    "Taux 10 ans US"
   DGS2:     "Taux 2 ans US"
@@ -121,8 +154,8 @@ fred_series:
 # ── Data pipeline ───────────────────────────────────────────
 data:
   cache_dir:        "data/cache"
-  cache_ttl_hours:  4           # données OHLCV : refresh après 4h
-  macro_ttl_hours:  24          # macro FRED : refresh quotidien
+  cache_ttl_hours:  4           # données OHLCV : refresh après 4h (et à chaque clôture)
+  macro_ttl_hours:  4           # séries FRED : refresh après 4h (publication du matin prise le jour même)
   default_period:   "2y"        # historique par défaut
   intraday_interval: "1d"       # granularité principale
   anomaly_zscore:   5.0         # seuil z-score pour anomalie

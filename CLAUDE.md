@@ -17,6 +17,14 @@ en entier systématiquement — y chercher (Grep) la section utile.
 ```
 TOUJOURS `venv\Scripts\python.exe` (jamais `python` global). Lancer pytest depuis la racine du projet.
 
+## Bot ML : stratégie vs plomberie (refonte 28/10/2026, détails CONTEXT.md)
+- Changer la STRATÉGIE = `ml/strategy.py` + section `strategy:` de config.yaml. Le live
+  (`ml_bot.py`) et le backtest (`ml/backtest.py`) appellent les mêmes fonctions : ne jamais
+  réintroduire de constante de stratégie dans l'un des deux.
+- Données : barres terminées uniquement (`fetch_ohlcv`), macro via `fetch_macro_features()`
+  (jamais `fetch_macro()`, gardé pour le rejeu figé), `merge_macro(..., ticker=)`.
+- Le bot ne gère QUE ses positions (`data/ml_positions.json`) ; ordres stop/objectif en GTC.
+
 ## Règles dures
 - JAMAIS de remplacement regex PowerShell sur les .py (Get-Content lit en ANSI →
   réécriture casse l'UTF-8/accents). Toujours l'outil Edit. (Incident du 12/06.)
