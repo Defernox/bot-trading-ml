@@ -41,3 +41,59 @@ def _isole_fichiers_etat(tmp_path, monkeypatch):
     monkeypatch.setattr(chemins, "JOURNAUX", tmp_path / "journaux")
     for var in ("ARRET_ENTREES", "MODE_TRADING", "CONFIRMER_LIVE", "ENTRAINEMENT_HEURE"):
         monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture
+def bot_cycle(tmp_path, monkeypatch):
+    """MLBot sans __init__, prêt pour _run_cycle : courtiers, données et
+    régime simulés (aucun accès réseau). Compte Alpaca de 100 000 $."""
+    from unittest.mock import MagicMock
+
+    import ml.market_regime as mr
+    import ml_bot
+    from exploitation.limites import GardeFous, Limites
+    from ml import strategy as strat
+    from ml.positions_book import PositionsBook
+    from ml.risk_manager import RiskManager
+
+    b = ml_bot.MLBot.__new__(ml_bot.MLBot)
+    b.cfg, b.dry_run = {}, False
+    b.params = strat.load_params()
+    b.models, b.last_train = {}, {}
+    b._once_marks, b._signal_sent, b._protect_checked = {}, {}, {}
+    b._stale_this_cycle = []
+    b._rules = strat.regime_rules("normal", b.params)
+    b.book = PositionsBook(tmp_path / "book.json")
+    b.risk = RiskManager()
+    b.alerts = MagicMock()
+    b.engine = MagicMock()
+    b.engine.ensure_protection.return_value = "ok"
+    b.pipeline = MagicMock()
+    b.fe = MagicMock()
+    b.tracker = MagicMock()
+    b.tracker.equity_curve.return_value = None
+    b.tracker.check_allocation_drift.return_value = []
+    b.garde_fous = GardeFous(Limites(), fichier=tmp_path / "garde_fous.json")
+    b.iteration = 1
+    b.etat_comptes = {"equite": {"alpaca": 100_000.0, "ibkr": 0.0},
+                      "cash": {"alpaca": 50_000.0, "ibkr": 0.0},
+                      "ok": {"alpaca"}, "positions": []}
+
+    def _etat():
+        e = b.etat_comptes
+        b._broker_cash = dict(e["cash"])
+        b._broker_equity = dict(e["equite"])
+        b._brokers_ok = set(e["ok"])
+        total = sum(e["equite"].values())
+        return {"portfolio_value": total, "cash": sum(e["cash"].values())}, list(e["positions"])
+    monkeypatch.setattr(b, "_get_account_state", _etat)
+    monkeypatch.setattr(b, "_sync_book", MagicMock())
+    for nom in ("_manage_exits", "_scan_pocket", "_maybe_dca", "_report_stale_data",
+                "_system_alert"):
+        monkeypatch.setattr(b, nom, MagicMock(return_value=[]))
+    monkeypatch.setattr(b, "_fetch_macro_safe", lambda now=None: None)
+    monkeypatch.setattr(b, "_get_open_order_tickers", lambda: set())
+    monkeypatch.setattr(b, "_should_send_daily_report", lambda now: False)
+    monkeypatch.setattr(mr, "get_regime", lambda: {
+        "regime": "normal", "vix": 15.0, "allow_new": True, "prob_bonus": 0.0, "size_mult": 1.0})
+    return b

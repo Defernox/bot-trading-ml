@@ -51,6 +51,7 @@ sys.path.insert(0, str(ROOT))
 from exploitation import (                             # noqa: E402
     battement, chemins, empreinte, interrupteur, journaux, planning, reglages,
 )
+from exploitation.limites import GardeFous, Limites     # noqa: E402
 from ml import strategy as strat                       # noqa: E402
 from ml.alert_system       import MLAlertSystem        # noqa: E402
 from ml.data_pipeline      import DataPipeline, data_health  # noqa: E402
@@ -129,6 +130,7 @@ class MLBot:
     _dernier_cycle: Optional[datetime] = None
     _forcer_cycle: bool = False         # cycle immédiat (retour de connexion IBKR)
     _arret_actif: Optional[str] = None  # dernière raison d'arrêt des entrées vue
+    garde_fous: Optional[GardeFous] = None   # limites dures (exploitation/limites.py)
 
     TRADE_IBKR:           bool  = True  # ✅ exécution IBKR (actions EU) validée en live
                                          # (tick Euronext arrondi + routage SMART → ordres remplis).
@@ -184,6 +186,8 @@ class MLBot:
             d.mkdir(parents=True, exist_ok=True)
         self.TICK_S = int(os.getenv("BOUCLE_RAPIDE_S", "") or self.TICK_S)
         self._heure_entrainement = planning.heure_entrainement(os.getenv("ENTRAINEMENT_HEURE", ""))
+        self.garde_fous = GardeFous(Limites.depuis_env())
+        self._reconcilies: set[str] = set()     # courtiers réconciliés depuis le (re)démarrage
 
     # ── Démarrage ─────────────────────────────────────────────────────────
 
@@ -302,6 +306,7 @@ class MLBot:
 
         def _au_retour() -> None:
             self._protect_checked.clear()       # protections revérifiées au prochain cycle
+            self.__dict__.setdefault("_reconcilies", set()).discard("ibkr")   # + réconciliation
             self._forcer_cycle = True
 
         ib.sur_reconnexion.append(_au_retour)
@@ -367,6 +372,10 @@ class MLBot:
             # 2. Registre ML ↔ brokers (positions fermées chez le broker par stop/objectif)
             self._sync_book(positions, current_prices)
 
+            # 2 bis. Réconciliation (démarrage / retour d'IBKR) : chaque position du
+            # bot a son stop chez le courtier ; les inconnues sont signalées
+            self._reconcilier(positions)
+
             # 3. Suivi du portefeuille + drawdown (coupe-circuit)
             snapshot = self.tracker.update(account, positions, current_prices)
             if self._once("drift", now):
@@ -384,6 +393,19 @@ class MLBot:
                 f"positions ML {len(self.book)} | mode={risk_state.mode}"
             )
 
+            # 3 bis. Garde-fous : exposition par courtier, perte du jour
+            self._expo = {b: sum(abs(float(pp.get("market_value") or 0)) for pp in positions
+                                 if pp.get("broker") == b) for b in ("alpaca", "ibkr")}
+            if self.garde_fous is not None:
+                franchie = self.garde_fous.suivre_pertes(
+                    now, getattr(self, "_broker_equity", {}), getattr(self, "_brokers_ok", set()))
+                if franchie:
+                    log.critical(f"🛑 PERTE MAXIMALE DU JOUR : {franchie} — plus aucune entrée "
+                                 f"jusqu'à demain (positions et stops toujours gérés)")
+                    self._system_alert("🛑 Perte maximale du jour atteinte",
+                                       f"{franchie}. Plus aucune entrée jusqu'à demain ; "
+                                       f"positions et stops toujours gérés.")
+
             # 4. Sorties des positions ML + protections chez le broker
             self._manage_exits(current_prices, now)
 
@@ -391,6 +413,12 @@ class MLBot:
             # ci-dessus ; aucune entrée (signaux ML, DCA) tant qu'il est actif
             if self._surveiller_interrupteur():
                 log.info("  Interrupteur d'arrêt actif — aucune entrée ce cycle")
+                return
+
+            # 4 ter. Limites du jour (perte max, nombre d'achats) : pas d'entrée
+            blocage = self.garde_fous.raison_blocage(now) if self.garde_fous is not None else None
+            if blocage:
+                log.warning(f"  Garde-fou : {blocage} — aucune entrée ce cycle")
                 return
 
             # 5. Coupe-circuit de drawdown (même règle que le backtest)
@@ -487,6 +515,46 @@ class MLBot:
             except Exception:
                 pass
 
+    def _reconcilier(self, positions: list[dict]) -> None:
+        """Au démarrage, puis à chaque retour d'IBKR : l'état réel des comptes
+        fait foi. Chaque position du bot doit avoir son stop chez le courtier
+        (reposé sinon, marché ouvert ou non, avec alerte). Une position que le
+        bot ne connaît pas est SIGNALÉE, jamais liquidée. Les ETF de la poche
+        DCA (sans stop par construction) ne sont pas « inconnus »."""
+        faits = self.__dict__.setdefault("_reconcilies", set())
+        a_faire = set(getattr(self, "_brokers_ok", set())) - faits
+        if not a_faire:
+            return
+        dca = set(_dca_etf_weights(self.cfg.get("dca") or {}))
+        livre = dict(self.book.items())
+        inconnues = [f"{pp.get('symbol')} ×{float(pp.get('qty') or 0):g} ({pp.get('broker')})"
+                     for pp in positions
+                     if pp.get("broker") in a_faire and pp.get("symbol")
+                     and pp["symbol"] not in livre and pp["symbol"] not in dca]
+        verifiees = reposees = 0
+        for t, e in livre.items():
+            if e.get("broker", "alpaca") not in a_faire:
+                continue
+            verifiees += 1
+            try:
+                status = self.engine.ensure_protection(e, dry_run=self.dry_run)
+            except Exception as ex:
+                log.warning(f"    [{t}] Réconciliation : protection non vérifiée ({ex})")
+                continue
+            self._protect_checked[t] = time.monotonic()
+            if status in ("placed", "dry_run"):
+                reposees += 1
+            self._suite_protection(t, e, status)
+        if inconnues:
+            log.warning(f"  Position(s) inconnue(s) du bot : {', '.join(inconnues)} — "
+                        f"non gérées, jamais liquidées automatiquement")
+            self._system_alert("⚠️ Position(s) inconnue(s) du bot",
+                               f"{', '.join(inconnues)}. Non gérées par le bot (ni stop ni "
+                               f"sortie), jamais liquidées automatiquement.")
+        faits |= a_faire
+        log.info(f"  Réconciliation {'+'.join(sorted(a_faire))} : {verifiees} position(s) du bot "
+                 f"vérifiée(s), {reposees} stop(s) reposé(s), {len(inconnues)} inconnue(s)")
+
     def _manage_exits(self, current_prices: dict[str, float], now: datetime) -> None:
         """Sorties stop / objectif / durée max des positions ML, puis vérification
         de leur protection chez le broker (stop + objectif GTC)."""
@@ -533,10 +601,25 @@ class MLBot:
             self._protect_checked[t] = mono
             try:
                 status = self.engine.ensure_protection(e, dry_run=self.dry_run)
-                if status == "placed":
-                    log.info(f"  🛡️ {t} : stop {e['stop']:.2f} / objectif {e['take']:.2f} reposés chez le broker")
+                self._suite_protection(t, e, status)
             except Exception as ex:
                 log.warning(f"    [{t}] Protection non vérifiée : {ex}")
+
+    def _suite_protection(self, ticker: str, e: dict, status: str) -> None:
+        """Journal + alerte selon le résultat d'ensure_protection."""
+        broker = str(e.get("broker", "alpaca")).upper()
+        if status == "placed":
+            log.warning(f"  🛡️ {ticker} : position SANS stop chez {broker} — stop {e['stop']:.2f} / "
+                        f"objectif {e['take']:.2f} reposés")
+            self._system_alert("🛡️ Stop reposé",
+                               f"{ticker} ({broker}) n'avait pas de stop chez le courtier : "
+                               f"stop {e['stop']:.2f} / objectif {e['take']:.2f} reposés.")
+        elif status == "invisible" and self._once(f"protection-invisible-{ticker}"):
+            log.error(f"  {ticker} : stop reposé il y a moins de 6 h mais toujours invisible chez "
+                      f"{broker} — à vérifier à la main")
+            self._system_alert("⚠️ Stop invisible",
+                               f"{ticker} ({broker}) : la protection reposée n'apparaît pas dans "
+                               f"les ordres ouverts. Vérifier dans le portail du courtier.")
 
     def _last_close(self, ticker: str) -> Optional[float]:
         try:
@@ -699,6 +782,15 @@ class MLBot:
             log.info(f"    [{ticker}] Cash {broker} insuffisant (reste ${budget:,.0f}) — skip")
             return None
 
+        # Limites dures (dernier rempart, indépendant de la stratégie)
+        now = datetime.now(timezone.utc)
+        expo = getattr(self, "_expo", {})
+        if self.garde_fous is not None:
+            refus = self.garde_fous.verifier_entree(now, order.notional, equity, expo.get(broker, 0.0))
+            if refus:
+                log.warning(f"    [{ticker}] Garde-fou : {refus} — ordre non passé")
+                return None
+
         # Exécution
         result = self.engine.execute_signal(order, dry_run=self.dry_run)
         if result.get("status") not in _OK_STATUSES:
@@ -708,6 +800,16 @@ class MLBot:
 
         self.alerts.order_executed(result)
         if not self.dry_run:
+            if self.garde_fous is not None:
+                self.garde_fous.noter_achat(now)
+            expo[broker] = expo.get(broker, 0.0) + order.notional
+            if result.get("protection_incomplete"):
+                # jambe stop/objectif rejetée : vérification au prochain cycle,
+                # sans attendre le délai de 30 min
+                self._protect_checked.pop(ticker, None)
+                self._system_alert("⚠️ Protection incomplète",
+                                   f"{ticker} : stop ou objectif rejeté par IBKR à l'entrée — "
+                                   f"repose automatique au prochain cycle.")
             # Registre ML : la position appartient au bot (sorties, protection)
             self.book.add(ticker, broker=broker, qty=order.qty,
                           entry_price=float(result.get("entry_price") or entry_price),
@@ -1220,10 +1322,22 @@ class MLBot:
 
         from trading_engine import log_trade, place_simple_order
         placed = []
+        now = datetime.now(timezone.utc)
+        expo = getattr(self, "_expo", {})
+        equite = float(getattr(self, "_broker_equity", {}).get("alpaca", 0))
+        gf = getattr(self, "garde_fous", None)
         for sym, amount in legs:
+            if gf is not None:
+                refus = gf.verifier_entree(now, amount, equite, expo.get("alpaca", 0.0))
+                if refus:
+                    log.warning(f"  DCA : {sym} non acheté — garde-fou : {refus}")
+                    continue
             try:
                 result = place_simple_order(sym, "buy", amount)
                 placed.append((sym, amount))
+                if gf is not None:
+                    gf.noter_achat(now)
+                expo["alpaca"] = expo.get("alpaca", 0.0) + amount
                 log.info(f"  DCA : {sym} ${amount:,.0f} envoyé (id {result.get('id', '?')})")
                 try:
                     log_trade(sym, "buy", amount, score=0, order=result, ia_reason="DCA passif")
@@ -1336,12 +1450,14 @@ def main() -> None:
         mode = reglages.mode_trading()
         cx = reglages.connexion_ib()
         planning.heure_entrainement(os.getenv("ENTRAINEMENT_HEURE", ""))
+        limites = Limites.depuis_env()
     except (reglages.ReglageInvalide, ValueError) as e:
         log.critical(f"Démarrage refusé : {e}")
         sys.exit(2)
     os.environ.setdefault("ALPACA_MODE", mode)      # Alpaca suit MODE_TRADING
     log.info(f"Mode {mode.upper()} | IBKR {cx.host}:{cx.port} (clientId {cx.client_id}) | "
              f"données {chemins.DONNEES} | modèles {chemins.MODELES} | journaux d'ordres {chemins.JOURNAUX}")
+    log.info(f"Limites dures : {limites.resume()}")
 
     # Garde mono-instance : refuse de démarrer si un autre ml_bot tourne déjà
     if not _acquire_single_instance():

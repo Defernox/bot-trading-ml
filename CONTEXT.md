@@ -629,3 +629,12 @@ Paquet `exploitation/` = plomberie, aucune règle de stratégie :
 - IBKRBroker : reconnexion 5 s → 120 s max, état relu au retour (reqAllOpenOrders + positions),
   compte réel refusé en paper (numéro ne commençant pas par « D »).
 - ml_bot : boucle rapide BOUCLE_RAPIDE_S (30 s) ; SIGTERM → arrêt propre en fin de tour.
+- `limites.py` (étape 2) : LIMITE_POSITION_PCT 10 / LIMITE_EXPOSITION_PCT 95 / LIMITE_ORDRES_JOUR 15 /
+  PERTE_MAX_JOUR_PCT 3 (en %). Vérifiées juste avant chaque achat (ML et DCA), au-dessus des règles
+  de la stratégie. Perte du jour = comptes LUS vs 1re valeur du jour (Paris), état dans
+  <DONNEES>/garde_fous.json ; franchie → plus d'entrée jusqu'au lendemain + alerte.
+- Protection : `ensure_protection` exige un STOP couvrant la quantité (un objectif seul ne compte
+  pas) ; sinon annule les sorties restantes et repose stop+objectif ; garde de 6 h anti-boucle
+  (statut « invisible »). Brackets IBKR marqués orderRef « ml-entry-… », jambe rejetée détectée.
+- Réconciliation (`MLBot._reconcilier`) au démarrage et au retour d'IBKR : stops vérifiés/reposés
+  même marché fermé ; positions inconnues signalées (hors ETF du DCA), JAMAIS liquidées.

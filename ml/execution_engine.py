@@ -53,6 +53,36 @@ def _client_order_id(ticker: str, kind: str = "entry") -> str:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
     return f"ml-{kind}-{ticker}-{stamp}-{uuid.uuid4().hex[:6]}"
 
+
+# Statuts IBKR d'un ordre qui ne travaillera pas (rejeté / annulé / inactif)
+_STATUTS_REJET = {"Cancelled", "ApiCancelled", "Inactive"}
+
+
+def _statut(trade) -> str:
+    try:
+        return str(trade.orderStatus.status or "")
+    except AttributeError:
+        return ""
+
+
+def _est_un_stop(ordre: dict) -> bool:
+    """Ordre de type stop (Alpaca : stop / stop_limit / trailing_stop ;
+    IBKR : STP / STP LMT / TRAIL)."""
+    t = str(ordre.get("type") or ordre.get("order_type") or "").upper().replace("_", " ")
+    return t.startswith(("STOP", "STP", "TRAIL"))
+
+
+def _quantite_couverte(stops: list[dict]) -> float:
+    """Quantité couverte par des stops ; inconnue → considérée couverte (pas
+    de repose sur une information manquante)."""
+    total = 0.0
+    for o in stops:
+        try:
+            total += abs(float(o["qty"]))
+        except (KeyError, TypeError, ValueError):
+            return float("inf")
+    return total
+
 # ── IBKR : import optionnel ────────────────────────────────────────────────────
 # ib_async = suite maintenue d'ib_insync (archivé depuis 2024), même API.
 try:
@@ -665,14 +695,35 @@ class IBKRBroker(BrokerBase):
         tp.tif       = "GTC"
         tp.transmit  = True   # dernier ordre → transmet tout le groupe
 
-        self.ib.placeOrder(contract, parent)
-        self.ib.placeOrder(contract, stop)
-        self.ib.placeOrder(contract, tp)
-        self.ib.sleep(1)   # laisser TWS confirmer
+        # Marque commune « ml-entry-… » : les trois jambes sont identifiables comme
+        # ordres du bot dans TWS / le portail IBKR (comme client_order_id chez Alpaca)
+        ref = _client_order_id(ticker)
+        for o in (parent, stop, tp):
+            o.orderRef = ref
+
+        jambes = {
+            "entrée":   self.ib.placeOrder(contract, parent),
+            "stop":     self.ib.placeOrder(contract, stop),
+            "objectif": self.ib.placeOrder(contract, tp),
+        }
+        self.ib.sleep(1)   # laisser la passerelle confirmer
+
+        # Rejet immédiat d'une jambe (prix hors tick, permission, marge…) : une
+        # entrée rejetée = pas d'ordre ; un stop/objectif rejeté = position
+        # potentiellement SANS protection → signalé pour repose immédiate.
+        rejets = {nom: _statut(t) for nom, t in jambes.items() if _statut(t) in _STATUTS_REJET}
+        if "entrée" in rejets:
+            log.error(f"[IBKR] {ticker} : ordre groupé rejeté ({rejets})")
+            return {"broker": "ibkr", "symbol": ticker, "side": side, "qty": qty,
+                    "order_id": parent.orderId, "status": "rejected",
+                    "error": f"ordre groupé rejeté par IBKR ({rejets})"}
+        if rejets:
+            log.critical(f"[IBKR] {ticker} : jambe(s) de protection rejetée(s) {rejets} — "
+                         f"position possiblement SANS stop, repose demandée")
 
         log.info(
             f"[IBKR] {ib_side} {qty}×{ticker} | "
-            f"stop={stop_price} | tp={take_profit_price} (arrondis au tick)"
+            f"stop={stop_price} | tp={take_profit_price} (arrondis au tick) | réf {ref}"
         )
         return {
             "broker":       "ibkr",
@@ -682,6 +733,8 @@ class IBKRBroker(BrokerBase):
             "order_id":     parent.orderId,
             "stop_price":   stop_price,
             "take_profit":  take_profit_price,
+            "status":       "submitted",
+            "protection_incomplete": bool(rejets),
         }
 
     def get_open_orders(self, ticker: str) -> list[dict]:
@@ -689,7 +742,7 @@ class IBKRBroker(BrokerBase):
         self._ensure_connected()
         return [{"id": t.order.orderId, "symbol": ticker,
                  "side": t.order.action.lower(), "type": t.order.orderType,
-                 "status": t.orderStatus.status}
+                 "qty": t.order.totalQuantity, "status": t.orderStatus.status}
                 for t in self.ib.openTrades()
                 if self._contract_to_ticker(t.contract) == ticker]
 
@@ -716,9 +769,10 @@ class IBKRBroker(BrokerBase):
         stop_price = self._round_to_tick(contract, stop_price)
         take_profit_price = self._round_to_tick(contract, take_profit_price)
         group = f"ml-{ticker}-{int(time.time())}"
+        ref = _client_order_id(ticker, "exit")
         orders = []
         for o in (StopOrder("SELL", qty, stop_price), LimitOrder("SELL", qty, take_profit_price)):
-            o.tif, o.ocaGroup, o.ocaType = "GTC", group, 1
+            o.tif, o.ocaGroup, o.ocaType, o.orderRef = "GTC", group, 1, ref
             self.ib.placeOrder(contract, o)
             orders.append(o.orderId)
         self.ib.sleep(1)
@@ -805,9 +859,14 @@ class ExecutionEngine:
 
     IBKR_SUFFIXES = {".PA", ".AS", ".L", ".DE", ".MI", ".ZU", ".TO"}
 
+    # Protection reposée récemment mais toujours invisible chez le courtier :
+    # on ne recommence pas avant ce délai (pas de boucle annuler / reposer)
+    REPOSE_RECENTE_S = 6 * 3600
+
     def __init__(self):
         self._alpaca: Optional[AlpacaBroker] = None
         self._ibkr:   Optional[IBKRBroker]   = None
+        self._reposes: dict[str, float] = {}     # ticker → horloge de la dernière repose
 
     @property
     def alpaca(self) -> AlpacaBroker:
@@ -930,6 +989,8 @@ class ExecutionEngine:
                 "take_profit":  order.take_profit,
                 "order_id":     raw.get("id", raw.get("order_id", "?")),
                 "status":       raw.get("status", "submitted"),
+                "error":        raw.get("error"),
+                "protection_incomplete": bool(raw.get("protection_incomplete")),
                 "timestamp":    datetime.now(timezone.utc).isoformat(),
                 "kelly_f":      order.kelly_f,
                 "risk_pct":     order.risk_pct,
@@ -959,11 +1020,13 @@ class ExecutionEngine:
         return result
 
     def ensure_protection(self, entry: dict, dry_run: bool = False) -> str:
-        """Vérifie qu'une position du bot a bien son stop et son objectif chez le
-        broker ; les repose sinon (ordres expirés, position reprise au démarrage).
+        """Vérifie qu'une position du bot a bien son STOP chez le courtier (un
+        objectif seul ne protège de rien) pour toute sa quantité ; sinon repose
+        stop + objectif liés (ordres expirés, jambe rejetée, position reprise).
 
         Returns:
-            "ok" (déjà protégée) | "placed" | "dry_run" | "skipped"
+            "ok" (protégée) | "placed" | "dry_run" | "skipped" |
+            "invisible" (reposée il y a moins de 6 h mais toujours pas vue)
         """
         ticker = entry.get("ticker", "")
         stop, take = float(entry.get("stop") or 0), float(entry.get("take") or 0)
@@ -973,12 +1036,21 @@ class ExecutionEngine:
         broker = self.route(ticker)
         open_orders = broker.get_open_orders(ticker)
         exits = [o for o in open_orders if str(o.get("side", "")).lower() == "sell"]
-        if exits:
+        stops = [o for o in exits if _est_un_stop(o)]
+        if stops and _quantite_couverte(stops) >= qty:
             return "ok"
         if dry_run:
-            log.info(f"[ENGINE] {ticker} sans protection — stop/objectif à reposer [DRY RUN]")
+            log.info(f"[ENGINE] {ticker} sans stop complet — stop/objectif à reposer [DRY RUN]")
             return "dry_run"
+        derniere = self._reposes.get(ticker)
+        if derniere is not None and time.monotonic() - derniere < self.REPOSE_RECENTE_S:
+            return "invisible"
+        if exits:
+            # objectif seul ou stop partiel : on repart d'une protection complète
+            # (sinon deux ordres de vente pourraient vendre plus que la position)
+            broker._cancel_orders_for(ticker)
         broker.place_oco_exit(ticker, qty, stop, take)
+        self._reposes[ticker] = time.monotonic()
         return "placed"
 
     def get_all_positions(self) -> list[dict]:
