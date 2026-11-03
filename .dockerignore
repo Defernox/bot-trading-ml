@@ -1,0 +1,34 @@
+# Jamais dans l'image : secrets, état local, environnement Windows
+.env
+.env.*
+!.env.example
+**/.env
+venv/
+.git/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+.ruff_cache/
+.claude/
+
+# Données, modèles et journaux : vivent dans les volumes Docker du serveur
+data/
+models/
+logs/
+*.log
+
+# Inutile au bot (tests, outils Windows, autres programmes, sauvegardes)
+tests/
+tools/
+dashboard/
+scalping/
+rejeu_memoire/
+deploiement/
+*.bat
+*.vbs
+*.ps1
+*.avant-correctif*
+*.bak*
+trade_log.json
+auto_trade.json
+sent_alerts.json

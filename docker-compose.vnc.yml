@@ -1,0 +1,21 @@
+# DIAGNOSTIC SEULEMENT : voir l'écran d'IB Gateway (fenêtre de connexion,
+# message d'erreur, validation en attente…) par VNC.
+#
+# Le port VNC est publié sur 127.0.0.1 du serveur UNIQUEMENT : on y accède par
+# un tunnel SSH, jamais directement.
+#
+#   Sur le serveur (dans /opt/trading) :
+#     docker compose -f docker-compose.yml -f docker-compose.vnc.yml up -d ib-gateway
+#   Sur le PC (Git Bash), laisser ouvert :
+#     ssh -N -L 5900:127.0.0.1:5900 ubuntu@dreamjob
+#   puis un client VNC (ex. TigerVNC) sur localhost:5900, mot de passe VNC_SERVER_PASSWORD.
+#   Fin du diagnostic (recrée la passerelle SANS VNC) :
+#     docker compose up -d ib-gateway
+#
+# Attention : recréer la passerelle relance une connexion à IBKR.
+services:
+  ib-gateway:
+    environment:
+      VNC_SERVER_PASSWORD: ${VNC_SERVER_PASSWORD:?VNC_SERVER_PASSWORD manquant dans .env}
+    ports:
+      - "127.0.0.1:5900:5900"

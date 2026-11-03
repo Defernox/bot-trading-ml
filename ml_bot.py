@@ -30,6 +30,7 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -651,6 +652,7 @@ class MLBot:
         existing |= self.book.tickers()
 
         for ticker in tickers:
+            battement.battre(f"cycle {self.iteration} {ticker}")
             try:
                 signal = self._process_ticker(ticker, pocket, macro, risk_state, existing)
                 if signal:
@@ -1413,6 +1415,32 @@ def _release_single_instance() -> None:
         pass
 
 
+# ── Chien de garde ─────────────────────────────────────────────────────────────
+
+def _chien_de_garde(seuil_s: float, verif_s: float = 60.0, sortie=os._exit) -> threading.Thread:
+    """Si la boucle principale ne bat plus depuis `seuil_s` secondes (appel réseau
+    bloqué sans délai, blocage d'une bibliothèque…), le processus s'arrête net :
+    Docker le relance (restart: unless-stopped). Un healthcheck « unhealthy »
+    seul ne relance rien."""
+    def _veiller() -> None:
+        while True:
+            time.sleep(verif_s)
+            age = battement.age_secondes()
+            if age is not None and age > seuil_s:
+                log.critical(f"Chien de garde : boucle principale figée depuis {age:.0f} s "
+                             f"— arrêt du processus pour relance par Docker")
+                for h in logging.getLogger().handlers:
+                    try:
+                        h.flush()
+                    except Exception:
+                        pass
+                sortie(3)
+                return
+    t = threading.Thread(target=_veiller, name="chien-de-garde", daemon=True)
+    t.start()
+    return t
+
+
 # ── CLI ────────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -1451,6 +1479,7 @@ def main() -> None:
         cx = reglages.connexion_ib()
         planning.heure_entrainement(os.getenv("ENTRAINEMENT_HEURE", ""))
         limites = Limites.depuis_env()
+        chien_s = float(os.getenv("CHIEN_DE_GARDE_S", "") or 1800)
     except (reglages.ReglageInvalide, ValueError) as e:
         log.critical(f"Démarrage refusé : {e}")
         sys.exit(2)
@@ -1458,6 +1487,10 @@ def main() -> None:
     log.info(f"Mode {mode.upper()} | IBKR {cx.host}:{cx.port} (clientId {cx.client_id}) | "
              f"données {chemins.DONNEES} | modèles {chemins.MODELES} | journaux d'ordres {chemins.JOURNAUX}")
     log.info(f"Limites dures : {limites.resume()}")
+    # SIMULATION=oui (1er déploiement) : tout est calculé, AUCUN ordre envoyé
+    dry_run = args.dry_run or reglages.oui(os.getenv("SIMULATION"))
+    if dry_run:
+        log.warning("SIMULATION : aucun ordre ne sera envoyé (--dry-run ou SIMULATION=oui)")
 
     # Garde mono-instance : refuse de démarrer si un autre ml_bot tourne déjà
     if not _acquire_single_instance():
@@ -1466,9 +1499,12 @@ def main() -> None:
     try:
         bot = MLBot(
             config_path=args.config,
-            dry_run=args.dry_run,
+            dry_run=dry_run,
             force_retrain=args.retrain,
         )
+        battement.battre("démarrage")            # le chien de garde part d'un battement frais
+        if chien_s > 0:
+            _chien_de_garde(chien_s)
 
         # docker stop envoie SIGTERM : on termine le tour en cours puis on sort
         def _sur_signal(signum, _frame):

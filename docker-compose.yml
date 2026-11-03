@@ -1,0 +1,117 @@
+# Bot de trading en PAPER sur le serveur dreamjob — dossier /opt/trading
+# Lancement (sur le serveur, dans /opt/trading) :   docker compose up -d --build
+#
+# Aucune ligne « ports: » : rien n'est joignable depuis le réseau local ni depuis
+# Internet. La passerelle IBKR n'est accessible QUE par le bot, sur le réseau
+# Docker privé « trading ». (Un port publié par Docker contournerait ufw.)
+name: trading
+
+services:
+
+  # ── IB Gateway + IBC (connexion automatique, redémarrage quotidien) ─────────
+  ib-gateway:
+    # Version FIGÉE (canal stable : IB Gateway 10.50.1f, IBC 3.24.2). Changer
+    # de version = modifier cette ligne, jamais « latest ».
+    image: ghcr.io/gnzsnz/ib-gateway:10.50.1f
+    restart: unless-stopped
+    # Seules les variables nécessaires à la passerelle lui sont transmises :
+    # elle ne voit ni les clés Alpaca ni le jeton Telegram.
+    environment:
+      TWS_USERID: ${TWS_USERID:?TWS_USERID manquant dans .env}
+      TWS_PASSWORD: ${TWS_PASSWORD:?TWS_PASSWORD manquant dans .env}
+      TRADING_MODE: paper                  # écrit en dur : jamais live depuis ce fichier
+      READ_ONLY_API: "no"                  # le bot doit pouvoir passer ses ordres paper
+      AUTO_RESTART_TIME: "07:00 AM"        # redémarrage quotidien, heure de Paris
+      TWOFA_TIMEOUT_ACTION: restart        # validation téléphone expirée → nouvel essai
+      RELOGIN_AFTER_TWOFA_TIMEOUT: "yes"
+      EXISTING_SESSION_DETECTED_ACTION: primary
+      BYPASS_WARNING: "yes"                # pas de fenêtre d'avertissement bloquante
+      ALLOW_BLIND_TRADING: "no"
+      JAVA_HEAP_SIZE: "768"                # Mo
+      TIME_ZONE: Europe/Paris
+      TZ: Europe/Paris
+    networks: [trading]
+    # Protège DreamJob sur une machine de 8 Go
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    cpus: 1.0
+    # L'image donne un sudo sans mot de passe à son utilisateur : interdit ici
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      # Le port API paper (interne au conteneur) répond = passerelle connectée
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/4002' || exit 1"]
+      interval: 60s
+      timeout: 10s
+      start_period: 180s
+      retries: 3
+    logging: &journal
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # ── Bot de trading ML ──────────────────────────────────────────────────────
+  bot:
+    build: .
+    image: trading-bot:local
+    restart: unless-stopped
+    # Démarre après la passerelle, mais n'attend PAS qu'elle soit connectée : le
+    # bot gère aussi Alpaca et les alertes, et se reconnecte seul à IBKR
+    # (essais toutes les 5 s → 2 min), y compris pendant la validation hebdomadaire.
+    depends_on:
+      ib-gateway:
+        condition: service_started
+    environment:
+      MODE_TRADING: paper                  # écrit en dur (le live exigerait en plus CONFIRMER_LIVE=oui)
+      SIMULATION: ${SIMULATION:-oui}       # oui = aucun ordre envoyé (premier déploiement)
+      IB_HOST: ib-gateway                  # nom du service sur le réseau privé
+      IB_PORT: "4004"                      # API paper relayée par la passerelle
+      IB_CLIENT_ID: "1"
+      ALPACA_API_KEY: ${ALPACA_API_KEY:?ALPACA_API_KEY manquant dans .env}
+      ALPACA_SECRET_KEY: ${ALPACA_SECRET_KEY:?ALPACA_SECRET_KEY manquant dans .env}
+      FRED_API_KEY: ${FRED_API_KEY:-}
+      ENTRAINEMENT_HEURE: ${ENTRAINEMENT_HEURE:-06:00}
+      LIMITE_POSITION_PCT: ${LIMITE_POSITION_PCT:-10}
+      LIMITE_EXPOSITION_PCT: ${LIMITE_EXPOSITION_PCT:-95}
+      LIMITE_ORDRES_JOUR: ${LIMITE_ORDRES_JOUR:-15}
+      PERTE_MAX_JOUR_PCT: ${PERTE_MAX_JOUR_PCT:-3}
+      ARRET_ENTREES: ${ARRET_ENTREES:-}
+      BOUCLE_RAPIDE_S: ${BOUCLE_RAPIDE_S:-30}
+      IB_RECONNEXION_MAX_S: ${IB_RECONNEXION_MAX_S:-120}
+      CHIEN_DE_GARDE_S: ${CHIEN_DE_GARDE_S:-1800}
+      TZ: Europe/Paris
+    volumes:
+      - donnees:/data                      # état, interrupteur STOP, signal de vie
+      - modeles:/modeles                   # modèles entraînés la nuit sur le serveur
+    networks: [trading]
+    mem_limit: 1g                          # pic mesuré ≈ 400 Mo pendant l'entraînement
+    memswap_limit: 1g
+    cpus: 1.5
+    pids_limit: 256
+    # Durcissement : système de fichiers en lecture seule (sauf volumes et /tmp),
+    # aucune capacité Linux, aucune élévation de privilèges
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # docker stop : le bot finit son tour (un cycle peut durer ~1 min) puis s'arrête
+    stop_grace_period: 2m
+    healthcheck:
+      test: ["CMD", "python", "-m", "exploitation.battement", "--age-max", "600"]
+      interval: 60s
+      timeout: 10s
+      start_period: 300s
+      retries: 3
+    logging: *journal
+
+networks:
+  # Réseau privé du projet : seuls ces deux conteneurs y sont (DreamJob est sur le
+  # sien). Pas « internal: true » car passerelle et bot doivent sortir vers
+  # Internet (serveurs IBKR, Alpaca, Yahoo, FRED, Telegram).
+  trading:
+    driver: bridge
+
+volumes:
+  donnees:
+  modeles:

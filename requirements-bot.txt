@@ -1,0 +1,50 @@
+# ============================================================
+# Dépendances du conteneur du bot ML (serveur Linux, Python 3.14)
+# ============================================================
+# Uniquement ce que ml_bot.py charge, versions FIGÉES (celles du venv du PC
+# où les 602 tests passent). Outils de dev (pytest, ruff), dashboard, Discord
+# et pandas-ta n'y sont pas. xgboost-cpu = même module « xgboost », sans la
+# bibliothèque CUDA NCCL (~200 Mo) inutile sur un portable sans GPU.
+# Régénération : voir deploiement/GUIDE.md (section « mettre à jour les dépendances »).
+aeventkit==2.1.0
+beautifulsoup4==4.14.3
+certifi==2026.5.20
+cffi==2.0.0
+charset-normalizer==3.4.7
+curl_cffi==0.15.0
+fredapi==0.5.2
+ib_async==2.1.0
+idna==3.18
+joblib==1.5.3
+markdown-it-py==4.2.0
+mdurl==0.1.2
+multitasking==0.0.13
+narwhals==2.22.1
+nest-asyncio==1.6.0
+numpy==2.4.6
+pandas==3.0.3
+peewee==4.0.6
+platformdirs==4.10.0
+protobuf==7.35.0
+psutil==7.2.2
+pyarrow==24.0.0
+pycparser==3.0
+Pygments==2.20.0
+python-dateutil==2.9.0.post0
+python-dotenv==1.2.2
+pytz==2026.2
+PyYAML==6.0.3
+requests==2.34.2
+rich==15.0.0
+scikit-learn==1.9.0
+scipy==1.17.1
+six==1.17.0
+soupsieve==2.8.4
+ta==0.11.0
+threadpoolctl==3.6.0
+typing_extensions==4.15.0
+tzdata==2025.3
+urllib3==2.7.0
+websockets==16.0
+xgboost-cpu==3.2.0
+yfinance==1.4.1

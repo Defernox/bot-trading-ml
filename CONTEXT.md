@@ -638,3 +638,11 @@ Paquet `exploitation/` = plomberie, aucune règle de stratégie :
   (statut « invisible »). Brackets IBKR marqués orderRef « ml-entry-… », jambe rejetée détectée.
 - Réconciliation (`MLBot._reconcilier`) au démarrage et au retour d'IBKR : stops vérifiés/reposés
   même marché fermé ; positions inconnues signalées (hors ETF du DCA), JAMAIS liquidées.
+- Conteneurs (étape 3) : `docker-compose.yml` (projet « trading ») = `ib-gateway`
+  (ghcr.io/gnzsnz/ib-gateway:10.50.1f, TRADING_MODE=paper en dur, redémarrage 07:00 AM Paris,
+  1,5 Go) + `bot` (Dockerfile, python:3.14.5-slim, uid 10001, lecture seule, cap_drop ALL, 1 Go,
+  volumes `donnees:/data` et `modeles:/modeles`). Bot → `ib-gateway:4004` (API paper relayée).
+  Aucun port publié ; VNC de diagnostic : `docker-compose.vnc.yml` (127.0.0.1:5900 + tunnel SSH).
+  Dépendances du conteneur : `requirements-bot.txt` (42 paquets figés, xgboost-cpu, sans dev).
+  `.env` du serveur : modèle `deploiement/.env.example` ; chaque service ne reçoit que SES variables.
+  SIMULATION=oui (défaut) = --dry-run. Chien de garde : battement > CHIEN_DE_GARDE_S (1800) → exit 3.
