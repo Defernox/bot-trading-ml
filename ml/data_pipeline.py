@@ -44,10 +44,11 @@ from ml import market_calendar as mcal
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
+from exploitation import chemins as _chemins  # noqa: E402
+
 # ── Logging ────────────────────────────────────────────────────────────────────
 
-def _setup_logger(name: str, log_dir: str = "logs") -> logging.Logger:
-    Path(log_dir).mkdir(parents=True, exist_ok=True)
+def _setup_logger(name: str, log_dir: str | Path | None = None) -> logging.Logger:
     logger = logging.getLogger(name)
     if logger.handlers:
         return logger
@@ -58,7 +59,12 @@ def _setup_logger(name: str, log_dir: str = "logs") -> logging.Logger:
     ch = logging.StreamHandler()
     ch.setFormatter(fmt)
     logger.addHandler(ch)
+    # Serveur : journaux sur la console uniquement (Docker les récupère)
+    if os.getenv("JOURNAUX_CONSOLE_SEULE", "").strip().lower() in ("oui", "1", "true"):
+        return logger
     # Fichier rotatif
+    log_dir = Path(log_dir) if log_dir else _chemins.JOURNAUX
+    log_dir.mkdir(parents=True, exist_ok=True)
     fh = logging.handlers.RotatingFileHandler(
         Path(log_dir) / "data_pipeline.log",
         maxBytes=10 * 1024 * 1024,
@@ -318,7 +324,7 @@ class DataPipeline:
 
     def __init__(self, config_path: str = "config/config.yaml"):
         self.cfg    = load_config(config_path)
-        self.cache  = DataCache(self.cfg["data"]["cache_dir"])
+        self.cache  = DataCache(_chemins.dans_donnees(self.cfg["data"]["cache_dir"]))
         self.ttl    = self.cfg["data"]["cache_ttl_hours"]
         self.macro_ttl = self.cfg["data"]["macro_ttl_hours"]
         self.zscore = self.cfg["data"]["anomaly_zscore"]

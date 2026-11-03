@@ -23,7 +23,8 @@ import yaml
 
 log = logging.getLogger("portfolio_tracker")
 
-DATA_DIR     = Path(__file__).parent.parent / "data"
+from exploitation import chemins as _chemins  # noqa: E402
+DATA_DIR     = _chemins.DONNEES
 SNAPSHOT_FILE = DATA_DIR / "portfolio_snapshots.json"
 CSV_FILE      = DATA_DIR / "portfolio_history.csv"
 REPORT_FILE   = DATA_DIR / "portfolio_report.html"

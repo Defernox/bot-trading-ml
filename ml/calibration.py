@@ -30,7 +30,8 @@ from pathlib import Path
 
 log = logging.getLogger("ml_calibration")
 
-DATA_DIR    = Path(__file__).parent.parent / "data"
+from exploitation import chemins as _chemins  # noqa: E402
+DATA_DIR    = _chemins.DONNEES
 STORE_FILE  = DATA_DIR / "ml_calibration.json"
 SIGNALS_FILE = DATA_DIR / "ml_signals.json"
 

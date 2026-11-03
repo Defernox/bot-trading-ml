@@ -41,7 +41,8 @@ load_dotenv()
 
 log = logging.getLogger("execution_engine")
 
-TRADE_LOG_FILE = Path(__file__).parent.parent / "logs" / "ml_trades.json"
+from exploitation import chemins as _chemins  # noqa: E402
+TRADE_LOG_FILE = _chemins.JOURNAUX / "ml_trades.json"
 TRADE_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 
 
@@ -332,66 +333,154 @@ class IBKRBroker(BrokerBase):
     Broker Interactive Brokers via ib_async.
     Nécessite IB Gateway ou TWS en cours d'exécution.
 
-    Configuration dans .env :
-      IBKR_HOST      = 127.0.0.1
-      IBKR_PORT      = 4002      (IB Gateway paper) | 4001 (live) | 7497 (TWS paper)
-      IBKR_CLIENT_ID = 1
+    Réglages (environnement, cf. exploitation/reglages.py) :
+      IB_HOST / IB_PORT / IB_CLIENT_ID   (repli : IBKR_HOST / IBKR_PORT / IBKR_CLIENT_ID)
+      IB_RECONNEXION_MAX_S               attente max entre deux essais (défaut 120 s)
+
+    Sûreté : en MODE_TRADING=paper, un compte IBKR réel (numéro ne commençant
+    pas par « D ») est refusé — connexion coupée, plus aucun essai jusqu'au
+    redémarrage du bot.
     """
 
-    def __init__(self):
-        if not IB_AVAILABLE:
+    # Reconnexion : 5 s, 10 s, 20 s, 40 s… plafonnée (120 s par défaut). IB
+    # Gateway redémarre chaque jour : le bot doit revenir vite, sans inonder les
+    # journaux (une ligne au 1er échec, puis une tous les 10 essais).
+    RECONNECT_BASE_S = 5
+    RECONNECT_MAX_S  = 120
+
+    def __init__(self, ib=None, horloge=time.monotonic, mode: Optional[str] = None):
+        if ib is None and not IB_AVAILABLE:
             raise ImportError(
                 "ib_async non installé. Exécuter : pip install ib_async\n"
                 "IB Gateway ou TWS doit être actif sur le port configuré."
             )
-
-        self.host      = os.getenv("IBKR_HOST",      "127.0.0.1")
-        self.port      = int(os.getenv("IBKR_PORT",  "4002"))
-        self.client_id = int(os.getenv("IBKR_CLIENT_ID", "1"))
-        self.ib        = IB()
+        from exploitation import reglages
+        cx = reglages.connexion_ib()
+        self.host, self.port, self.client_id = cx.host, cx.port, cx.client_id
+        if mode is None:
+            try:
+                mode = reglages.mode_trading()
+            except reglages.ReglageInvalide:
+                mode = "paper"                  # doute → le plus restrictif
+        self.mode = mode
+        self.reconnect_max_s = float(os.getenv("IB_RECONNEXION_MAX_S", "") or self.RECONNECT_MAX_S)
+        self.ib        = ib if ib is not None else IB()
+        self._horloge  = horloge
         self._connected = False
         self._tick_rules_cache: dict = {}   # marketRuleId → table d'incréments (ticks variables)
         self._conid_ticker: dict = {}       # conId → ticker (fiabilise la reconstruction)
         self._fail_count = 0
-        self._next_attempt = 0.0            # monotonic : pas de nouvel essai avant
+        self._next_attempt = 0.0            # horloge : pas de nouvel essai avant
         self._bad_contracts: dict[str, str] = {}   # ticker → date (contrat introuvable)
-
-    # Reconnexion espacée : IB Gateway éteint = 777 essais × 3 lignes d'erreur
-    # dans les logs avant (un essai par cycle de 5 min, sans fin).
-    RECONNECT_BASE_S = 300
-    RECONNECT_MAX_S  = 1800
+        self._deja_connecte = False
+        self.perdue_depuis: Optional[float] = None  # horloge : début de la coupure en cours
+        self.reconnexions = 0                        # reconnexions réussies depuis le démarrage
+        self.compte_refuse: Optional[str] = None     # compte réel vu en mode paper
+        self.sur_reconnexion: list = []              # rappels après chaque (re)connexion
 
     def connect(self) -> bool:
-        """Établit la connexion à IB Gateway/TWS (essais espacés en cas d'échec)."""
+        """Établit (ou rétablit) la connexion à IB Gateway, essais espacés.
+
+        Au retour, l'état est RELU chez IBKR (positions, tous les ordres ouverts)
+        et les rappels `sur_reconnexion` sont appelés : le bot repart de l'état
+        réel du compte, pas de sa mémoire."""
         if self._connected and self.ib.isConnected():
             return True
-        now = time.monotonic()
-        if now < self._next_attempt:
-            return False
-        try:
-            self.ib.connect(self.host, self.port, clientId=self.client_id, timeout=10)
-            self._connected = True
+        now = self._horloge()
+        if self._connected:                      # tombée depuis le dernier passage
+            self._connected = False
             self._fail_count = 0
             self._next_attempt = 0.0
-            log.info(
-                f"[IBKR] Connecté à {self.host}:{self.port} "
-                f"(clientId={self.client_id})"
-            )
-            return True
+            self.perdue_depuis = now
+            log.warning("[IBKR] Connexion perdue — reconnexion automatique")
+        if self.compte_refuse:
+            return False
+        if now < self._next_attempt:
+            return False
+        if self.perdue_depuis is None:
+            self.perdue_depuis = now
+        try:
+            self.ib.connect(self.host, self.port, clientId=self.client_id, timeout=10)
         except Exception as e:
-            self._fail_count += 1
-            wait = min(self.RECONNECT_BASE_S * self._fail_count, self.RECONNECT_MAX_S)
-            self._next_attempt = now + wait
-            msg = (f"[IBKR] Connexion échouée ({e}) — prochain essai dans "
-                   f"{wait // 60:.0f} min")
-            if self._fail_count == 1 or self._fail_count % 12 == 0:
-                log.error(msg)
-            else:
-                log.debug(msg)
+            self._echec(now, f"{type(e).__name__}: {e}".rstrip(": "))
+            return False
+        if not self._verifier_compte(now):
             return False
 
+        coupure = now - self.perdue_depuis if self.perdue_depuis is not None else 0.0
+        self._connected = True
+        self._fail_count = 0
+        self._next_attempt = 0.0
+        self.perdue_depuis = None
+        if self._deja_connecte:
+            self.reconnexions += 1
+            log.info(f"[IBKR] Reconnecté à {self.host}:{self.port} après {coupure:.0f} s "
+                     f"(reconnexion n°{self.reconnexions})")
+        else:
+            log.info(f"[IBKR] Connecté à {self.host}:{self.port} (clientId={self.client_id})")
+        self._deja_connecte = True
+        self._relire_etat()
+        for rappel in list(self.sur_reconnexion):
+            try:
+                rappel()
+            except Exception as e:
+                log.warning(f"[IBKR] Rappel après reconnexion en échec : {e}")
+        return True
+
+    def _echec(self, now: float, raison: str) -> None:
+        self._fail_count += 1
+        wait = min(self.RECONNECT_BASE_S * 2 ** (self._fail_count - 1), self.reconnect_max_s)
+        self._next_attempt = now + wait
+        msg = (f"[IBKR] Connexion impossible ({raison}) — essai n°{self._fail_count}, "
+               f"prochain dans {wait:.0f} s")
+        if self._fail_count == 1 or self._fail_count % 10 == 0:
+            log.error(msg)
+        else:
+            log.debug(msg)
+
+    def _verifier_compte(self, now: float) -> bool:
+        """Contrôle paper/réel du compte servi par la passerelle."""
+        from exploitation.reglages import compte_paper, masquer_compte
+        try:
+            comptes = [c for c in (self.ib.managedAccounts() or []) if c]
+        except Exception:
+            comptes = []
+        if not comptes:
+            self.ib.disconnect()
+            self._echec(now, "compte IBKR illisible, nature paper/réel invérifiable")
+            return False
+        abreges = ", ".join(masquer_compte(c) for c in comptes)
+        papier = all(compte_paper(c) for c in comptes)
+        if self.mode == "paper" and not papier:
+            self.compte_refuse = abreges
+            self.ib.disconnect()
+            log.critical(f"[IBKR] Compte RÉEL détecté ({abreges}) alors que MODE_TRADING=paper "
+                         f"— connexion coupée, aucun ordre IBKR jusqu'au redémarrage")
+            return False
+        if self.mode == "live" and papier:
+            log.warning(f"[IBKR] Compte paper ({abreges}) alors que MODE_TRADING=live")
+        log.info(f"[IBKR] Compte {abreges} ({'paper' if papier else 'réel'})")
+        return True
+
+    def _relire_etat(self) -> None:
+        """Relit chez IBKR les positions et TOUS les ordres ouverts (y compris
+        ceux passés lors d'une session précédente)."""
+        try:
+            ordres = self.ib.reqAllOpenOrders()
+            positions = self.ib.positions()
+            log.info(f"[IBKR] État relu chez IBKR : {len(positions)} position(s), "
+                     f"{len(ordres)} ordre(s) ouvert(s)")
+        except Exception as e:
+            log.warning(f"[IBKR] Relecture de l'état impossible : {e}")
+
+    def coupure_s(self) -> Optional[float]:
+        """Durée de la coupure en cours (s), None si connecté ou jamais tenté."""
+        if self.is_connected() or self.perdue_depuis is None:
+            return None
+        return self._horloge() - self.perdue_depuis
+
     def disconnect(self) -> None:
-        if self._connected:
+        if self._connected or self.ib.isConnected():
             self.ib.disconnect()
             self._connected = False
             log.info("[IBKR] Déconnecté")
@@ -733,6 +822,17 @@ class ExecutionEngine:
             self._ibkr.connect()
         return self._ibkr
 
+    def attendre(self, secondes: float) -> None:
+        """Pause qui laisse ib_async traiter ses messages pendant l'attente
+        (exécutions, perte de connexion) — time.sleep le bloquait."""
+        if self._ibkr is not None and self._ibkr.is_connected():
+            try:
+                self._ibkr.ib.sleep(secondes)
+                return
+            except Exception as e:
+                log.debug(f"[IBKR] attente interrompue ({e})")
+        time.sleep(secondes)
+
     def route(self, ticker: str) -> BrokerBase:
         """Sélectionne le broker adapté au ticker."""
         if "=X" in ticker:
@@ -759,6 +859,14 @@ class ExecutionEngine:
         """
         if not order.approved:
             raise ValueError(f"Ordre non approuvé pour {order.ticker} : {order.reject_reason}")
+
+        # Interrupteur d'arrêt : aucune nouvelle entrée, quel que soit l'appelant
+        from exploitation import interrupteur
+        arret = interrupteur.raison_arret()
+        if arret and not dry_run:
+            log.warning(f"[ENGINE] Entrée {order.ticker} refusée — interrupteur d'arrêt actif ({arret})")
+            return {"symbol": order.ticker, "ticker": order.ticker, "status": "refuse_arret",
+                    "error": f"interrupteur d'arrêt actif ({arret})"}
 
         broker = self.route(order.ticker)
         broker_name = "alpaca" if isinstance(broker, AlpacaBroker) else "ibkr"

@@ -27,6 +27,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
+import signal
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -46,6 +48,9 @@ except Exception:
 ROOT = Path(__file__).parent
 sys.path.insert(0, str(ROOT))
 
+from exploitation import (                             # noqa: E402
+    battement, chemins, empreinte, interrupteur, journaux, planning, reglages,
+)
 from ml import strategy as strat                       # noqa: E402
 from ml.alert_system       import MLAlertSystem        # noqa: E402
 from ml.data_pipeline      import DataPipeline, data_health  # noqa: E402
@@ -74,18 +79,10 @@ _PROTECTION_CHECK_S = 1800
 # ── Logging ────────────────────────────────────────────────────────────────────
 
 def _setup_logging(level: str = "INFO") -> None:
-    fmt = "%(asctime)s  %(levelname)-8s  %(name)s — %(message)s"
-    logging.basicConfig(
-        level=getattr(logging, level.upper(), logging.INFO),
-        format=fmt,
-        handlers=[
-            logging.StreamHandler(),
-            logging.FileHandler(ROOT / "logs" / "ml_bot.log", encoding="utf-8"),
-        ],
-    )
-    # Réduire le bruit : ib_async dumpe chaque ordre/statut en INFO (logs énormes)
-    for noisy in ("ib_async", "ib_async.wrapper", "ib_async.client", "ib_async.ib"):
-        logging.getLogger(noisy).setLevel(logging.WARNING)
+    """Journaux sur la sortie standard, une ligne par événement, heure UTC +
+    heures de marché, secrets masqués (exploitation/journaux.py). Fichier en
+    plus seulement si FICHIER_JOURNAL est fixé."""
+    journaux.configurer(level)
 
 
 log = logging.getLogger("ml_bot")
@@ -122,6 +119,16 @@ class MLBot:
 
     SCAN_INTERVAL_SEC: int = 300        # 5 min entre chaque cycle (config bot.scan_interval_sec)
     DAILY_REPORT_H:    int = 23         # rapport HTML à 23h UTC
+    TICK_S:            int = 30         # boucle rapide : battement, interrupteur, connexion IBKR
+                                         # (BOUCLE_RAPIDE_S) ; un cycle de décision part à
+                                         # l'intervalle normal OU dès l'ouverture d'un marché
+
+    # Exploitation (valeurs par défaut au niveau de la classe : les tests
+    # construisent le bot sans __init__)
+    _heure_entrainement = None          # ENTRAINEMENT_HEURE (Paris) → entraînement de nuit
+    _dernier_cycle: Optional[datetime] = None
+    _forcer_cycle: bool = False         # cycle immédiat (retour de connexion IBKR)
+    _arret_actif: Optional[str] = None  # dernière raison d'arrêt des entrées vue
 
     TRADE_IBKR:           bool  = True  # ✅ exécution IBKR (actions EU) validée en live
                                          # (tick Euronext arrondi + routage SMART → ordres remplis).
@@ -129,7 +136,7 @@ class MLBot:
                                          # paper en attente). Peut être activé SANS redémarrer via
                                          # le fichier témoin data/forex_enabled.flag
                                          # (créé par check_forex_permission.py quand IBKR accepte).
-    _FOREX_FLAG = Path(__file__).parent / "data" / "forex_enabled.flag"
+    _FOREX_FLAG = chemins.DONNEES / "forex_enabled.flag"
 
     def _forex_allowed(self) -> bool:
         """Forex autorisé si TRADE_FOREX=True OU si le fichier témoin existe
@@ -172,21 +179,25 @@ class MLBot:
         self._stale_this_cycle: list[dict]     = []
         self._rules: dict = strat.regime_rules("normal", self.params)
 
-        # Créer le répertoire de logs
-        (ROOT / "logs").mkdir(exist_ok=True)
+        # Dossiers d'état (volumes Docker sur le serveur)
+        for d in (chemins.DONNEES, chemins.JOURNAUX):
+            d.mkdir(parents=True, exist_ok=True)
+        self.TICK_S = int(os.getenv("BOUCLE_RAPIDE_S", "") or self.TICK_S)
+        self._heure_entrainement = planning.heure_entrainement(os.getenv("ENTRAINEMENT_HEURE", ""))
 
     # ── Démarrage ─────────────────────────────────────────────────────────
 
     def start(self) -> None:
         """Démarre la boucle principale."""
         p = self.params
-        log.info("=" * 60)
-        log.info("  ML Bot — Démarrage")
-        log.info(f"  dry_run={self.dry_run} | force_retrain={self.force_retrain}")
-        log.info(f"  Stratégie : proba ≥ {p.min_probability:.0%} (+{p.stress_prob_bonus:.0%} en stress) "
+        log.info("ML Bot — démarrage")
+        log.info(f"dry_run={self.dry_run} | force_retrain={self.force_retrain} | "
+                 f"cycle {self.SCAN_INTERVAL_SEC} s + ouvertures | boucle rapide {self.TICK_S} s | "
+                 f"entraînement {self._heure_entrainement.strftime('%H:%M') + ' (Paris)' if self._heure_entrainement else 'dans le cycle (24 h)'}")
+        log.info(f"Stratégie : proba ≥ {p.min_probability:.0%} (+{p.stress_prob_bonus:.0%} en stress) "
                  f"| sortie {p.max_hold_days} j | ≤ {p.max_positions} positions "
                  f"| coupe-circuit DD {p.max_drawdown_stop:.0%}")
-        log.info("=" * 60)
+        self._log_empreinte_modeles()
 
         self.alerts.bot_started({
             "dry_run":      self.dry_run,
@@ -204,26 +215,104 @@ class MLBot:
             log.info("Force ré-entraînement au démarrage...")
             self._retrain_all(universes)
 
-        # Boucle principale
+        # Retour d'IBKR après une coupure → cycle complet immédiat (état relu,
+        # protections revérifiées)
+        self._brancher_reconnexion()
+
+        # Boucle rapide (TICK_S) : battement, interrupteur, connexion ; cycle de
+        # décision quand il est dû (intervalle normal ou ouverture d'un marché)
         try:
             while self._running:
-                self.iteration += 1
-                self._run_cycle(universes)
-                log.debug(f"  Cycle #{self.iteration} terminé. Prochaine exécution dans {self.SCAN_INTERVAL_SEC}s")
-                time.sleep(self.SCAN_INTERVAL_SEC)
+                self._tour(universes, datetime.now(timezone.utc))
+                self._attendre(self.TICK_S)
         except KeyboardInterrupt:
             log.info("Arrêt demandé par l'utilisateur (Ctrl+C)")
             self.alerts.bot_stopped("Arrêt manuel (Ctrl+C)")
+            return
         except Exception as e:
             log.exception(f"Erreur fatale : {e}")
             self.alerts.system_error("ml_bot", str(e), "Boucle principale")
             self.alerts.bot_stopped(f"Erreur fatale : {e}")
             raise
+        finally:
+            ib = getattr(self.engine, "_ibkr", None)
+            if ib is not None:
+                try:
+                    ib.disconnect()
+                except Exception:
+                    pass
+        self.alerts.bot_stopped("Arrêt demandé")
 
     def stop(self) -> None:
-        """Arrête proprement la boucle."""
+        """Arrête proprement la boucle (à la fin du tour en cours)."""
         self._running = False
         log.info("Arrêt du bot ML...")
+
+    # ── Boucle rapide ─────────────────────────────────────────────────────
+
+    def _tour(self, universes: dict[str, list[str]], now: datetime) -> None:
+        """Un tour de boucle rapide."""
+        battement.battre(f"cycle {self.iteration}")
+        self._surveiller_interrupteur()
+        if self.TRADE_IBKR:
+            try:
+                self.engine.ibkr.connect()       # no-op si connecté ; essais espacés sinon
+            except Exception as e:
+                log.debug(f"[IBKR] indisponible : {e}")
+        if self._forcer_cycle or planning.cycle_du(now, self._dernier_cycle, self.SCAN_INTERVAL_SEC):
+            self._forcer_cycle = False
+            self._dernier_cycle = now
+            self.iteration += 1
+            self._run_cycle(universes)
+            battement.battre(f"cycle {self.iteration} terminé")
+        self._entrainement_nocturne(universes, now)
+
+    def _attendre(self, secondes: float) -> None:
+        """Attente par tranches d'une seconde : un arrêt demandé (SIGTERM de
+        Docker) est pris en compte sans attendre la fin du délai, et ib_async
+        traite ses messages pendant ce temps."""
+        fin = time.monotonic() + secondes
+        while self._running:
+            reste = fin - time.monotonic()
+            if reste <= 0:
+                break
+            self.engine.attendre(min(1.0, reste))
+
+    def _surveiller_interrupteur(self) -> Optional[str]:
+        """Raison d'arrêt des entrées (None = entrées permises). Journalise
+        chaque changement d'état."""
+        raison = interrupteur.raison_arret()
+        if raison != self._arret_actif:
+            if raison:
+                log.warning(f"⏸ Interrupteur d'arrêt ACTIF ({raison}) — aucune nouvelle entrée, "
+                            f"surveillance et protection des positions maintenues")
+            elif self._arret_actif:
+                log.info("▶ Interrupteur d'arrêt levé — entrées de nouveau permises")
+            self._arret_actif = raison
+        return raison
+
+    def _brancher_reconnexion(self) -> None:
+        if not self.TRADE_IBKR:
+            return
+        try:
+            ib = self.engine.ibkr
+        except Exception as e:
+            log.warning(f"[IBKR] non disponible au démarrage : {e}")
+            return
+
+        def _au_retour() -> None:
+            self._protect_checked.clear()       # protections revérifiées au prochain cycle
+            self._forcer_cycle = True
+
+        ib.sur_reconnexion.append(_au_retour)
+
+    def _log_empreinte_modeles(self) -> None:
+        e = empreinte.empreinte_modeles(MODELS_DIR)
+        if not e["n"]:
+            log.warning(f"Modèles : aucun dans {MODELS_DIR} — entraînement au premier cycle")
+            return
+        log.info(f"Modèles : {e['n']} fichiers, empreinte {e['empreinte']}, "
+                 f"entraînés du {e['du']} au {e['au']} (UTC)")
 
     # ── Utilitaires ───────────────────────────────────────────────────────
 
@@ -297,6 +386,12 @@ class MLBot:
 
             # 4. Sorties des positions ML + protections chez le broker
             self._manage_exits(current_prices, now)
+
+            # 4 bis. Interrupteur d'arrêt : sorties et protections ont tourné
+            # ci-dessus ; aucune entrée (signaux ML, DCA) tant qu'il est actif
+            if self._surveiller_interrupteur():
+                log.info("  Interrupteur d'arrêt actif — aucune entrée ce cycle")
+                return
 
             # 5. Coupe-circuit de drawdown (même règle que le backtest)
             if strat.kill_switch(risk_state.drawdown_current, p):
@@ -744,7 +839,16 @@ class MLBot:
                 log.warning(f"    [{ticker}] Modèle illisible ({e}) — ré-entraînement")
 
         last = self.last_train.get(ticker, datetime.min.replace(tzinfo=timezone.utc))
-        needs_train = ticker not in self.models or (now - last) >= retrain_delta
+        if self._heure_entrainement is not None:
+            # Entraînement de nuit : en séance, on n'entraîne QUE le modèle absent
+            # ou incompatible ; un modèle simplement âgé attend la fenêtre de nuit
+            needs_train = ticker not in self.models
+            if not needs_train and (now - last) >= retrain_delta + timedelta(hours=24) \
+                    and self._once(f"modele-age-{ticker}", now):
+                log.warning(f"    [{ticker}] modèle de {(now - last).total_seconds() / 3600:.0f} h "
+                            f"— entraînement de nuit manqué ?")
+        else:
+            needs_train = ticker not in self.models or (now - last) >= retrain_delta
 
         if needs_train:
             log.info(f"    [{ticker}] Entraînement du modèle...")
@@ -761,12 +865,24 @@ class MLBot:
 
         return self.models.get(ticker)
 
-    def _retrain_all(self, universes: dict[str, list[str]]) -> None:
-        """Ré-entraîne tous les modèles des univers configurés."""
+    def _retrain_all(self, universes: dict[str, list[str]],
+                     age_min_h: Optional[float] = None) -> int:
+        """Ré-entraîne les modèles des univers configurés (tous, ou seulement
+        ceux de plus de `age_min_h` heures). Renvoie le nombre entraîné."""
         p = self.params
-        macro = self._fetch_macro_safe(datetime.now(timezone.utc))
+        now = datetime.now(timezone.utc)
+        macro = self._fetch_macro_safe(now)
+        n = 0
         for pocket, tickers in universes.items():
             for ticker in tickers:
+                if not self._running and age_min_h is not None:
+                    log.info("  Entraînement interrompu (arrêt demandé)")
+                    return n
+                if age_min_h is not None:
+                    saved = self._model_saved_at(ticker)
+                    if saved and (now - saved).total_seconds() < age_min_h * 3600:
+                        continue
+                battement.battre(f"entraînement {ticker}")
                 try:
                     log.info(f"  Entraînement [{ticker}]...")
                     df = self.pipeline.fetch_ohlcv(ticker, period=p.history_period)
@@ -781,8 +897,39 @@ class MLBot:
                     model.save(ticker)
                     self.models[ticker] = model
                     self.last_train[ticker] = datetime.now(timezone.utc)
+                    n += 1
                 except Exception as e:
                     log.warning(f"  [{ticker}] Erreur entraînement : {e}")
+        return n
+
+    _FICHIER_ENTRAINEMENT = "dernier_entrainement.txt"
+
+    def _entrainement_nocturne(self, universes: dict[str, list[str]], now: datetime) -> None:
+        """Entraînement de nuit à heure fixe (ENTRAINEMENT_HEURE, heure de Paris,
+        fenêtre de 3 h), une fois par jour, mémorisé sur disque (un redémarrage
+        ne ré-entraîne pas deux fois). Même fréquence que l'ancien entraînement
+        « au fil des cycles » (strategy.retrain_interval_h), mais hors séance."""
+        if self._heure_entrainement is None:
+            return
+        jour = planning.fenetre_entrainement(now, self._heure_entrainement)
+        if jour is None:
+            return
+        marque = chemins.DONNEES / self._FICHIER_ENTRAINEMENT
+        try:
+            if marque.read_text(encoding="utf-8").strip() == jour:
+                return
+        except OSError:
+            pass
+        age_min = max(float(self.params.retrain_interval_h) - 6, 1.0)
+        log.info(f"Entraînement de nuit du {jour} — modèles de plus de {age_min:.0f} h")
+        t0 = time.monotonic()
+        n = self._retrain_all(universes, age_min_h=age_min)
+        if not self._running:
+            return
+        marque.parent.mkdir(parents=True, exist_ok=True)
+        marque.write_text(jour, encoding="utf-8")
+        log.info(f"Entraînement de nuit terminé : {n} modèle(s) en {time.monotonic() - t0:.0f} s")
+        self._log_empreinte_modeles()
 
     # ── Compte broker ─────────────────────────────────────────────────────
 
@@ -998,7 +1145,7 @@ class MLBot:
         except Exception as e:
             log.debug(f"Alerte régime non envoyée : {e}")
 
-    _DCA_STAMP = Path(__file__).parent / "data" / "last_dca.txt"
+    _DCA_STAMP = chemins.DONNEES / "last_dca.txt"
 
     def _maybe_dca(self, snapshot: dict) -> None:
         """
@@ -1183,6 +1330,19 @@ def main() -> None:
 
     _setup_logging(args.log_level)
 
+    # Réglages d'exécution : refus net de démarrer si incohérents (live non
+    # confirmé, ALPACA_MODE contradictoire, heure d'entraînement illisible…)
+    try:
+        mode = reglages.mode_trading()
+        cx = reglages.connexion_ib()
+        planning.heure_entrainement(os.getenv("ENTRAINEMENT_HEURE", ""))
+    except (reglages.ReglageInvalide, ValueError) as e:
+        log.critical(f"Démarrage refusé : {e}")
+        sys.exit(2)
+    os.environ.setdefault("ALPACA_MODE", mode)      # Alpaca suit MODE_TRADING
+    log.info(f"Mode {mode.upper()} | IBKR {cx.host}:{cx.port} (clientId {cx.client_id}) | "
+             f"données {chemins.DONNEES} | modèles {chemins.MODELES} | journaux d'ordres {chemins.JOURNAUX}")
+
     # Garde mono-instance : refuse de démarrer si un autre ml_bot tourne déjà
     if not _acquire_single_instance():
         sys.exit(1)
@@ -1193,6 +1353,13 @@ def main() -> None:
             dry_run=args.dry_run,
             force_retrain=args.retrain,
         )
+
+        # docker stop envoie SIGTERM : on termine le tour en cours puis on sort
+        def _sur_signal(signum, _frame):
+            log.info(f"Signal {signal.Signals(signum).name} reçu — arrêt en fin de tour")
+            bot.stop()
+        signal.signal(signal.SIGTERM, _sur_signal)
+
         bot.start()
     finally:
         _release_single_instance()

@@ -18,13 +18,13 @@ import json
 import logging
 import sqlite3
 from datetime import date, datetime
-from pathlib import Path
 from threading import Lock
 
 log = logging.getLogger(__name__)
 
-_DB_PATH  = Path(__file__).parent / "data" / "alerts.db"
-_JSON_OLD = Path(__file__).parent / "data" / "alert_history.json"
+from exploitation import chemins as _chemins  # noqa: E402
+_DB_PATH  = _chemins.DONNEES / "alerts.db"
+_JSON_OLD = _chemins.DONNEES / "alert_history.json"
 _DB_PATH.parent.mkdir(exist_ok=True)
 
 # ── Thread-safe connection pool simplifié ─────────────────────

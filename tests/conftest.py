@@ -34,3 +34,10 @@ def _isole_fichiers_etat(tmp_path, monkeypatch):
     monkeypatch.setattr(execution_engine, "TRADE_LOG_FILE", tmp_path / "ml_trades.json")
     monkeypatch.setattr(positions_book, "BOOK_FILE", tmp_path / "ml_positions.json")
     monkeypatch.setattr(positions_book, "ML_TRADES_FILE", tmp_path / "ml_trades.json")
+    # Dossiers d'exploitation (11/2026) : fichier STOP, battement, marque
+    # d'entraînement… jamais dans le vrai data/ ; variables du serveur neutralisées
+    from exploitation import chemins
+    monkeypatch.setattr(chemins, "DONNEES", tmp_path / "donnees")
+    monkeypatch.setattr(chemins, "JOURNAUX", tmp_path / "journaux")
+    for var in ("ARRET_ENTREES", "MODE_TRADING", "CONFIRMER_LIVE", "ENTRAINEMENT_HEURE"):
+        monkeypatch.delenv(var, raising=False)

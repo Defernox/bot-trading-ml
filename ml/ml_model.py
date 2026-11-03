@@ -37,7 +37,8 @@ except ImportError:
 
 log = logging.getLogger("ml_model")
 
-MODELS_DIR = Path(__file__).parent.parent / "models"
+from exploitation import chemins as _chemins  # noqa: E402
+MODELS_DIR = _chemins.MODELES
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 

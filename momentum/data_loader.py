@@ -20,7 +20,8 @@ import pandas as pd
 
 log = logging.getLogger("momentum.data")
 
-CACHE_DIR = Path(__file__).parent.parent / "data" / "momentum_cache"
+from exploitation import chemins as _chemins  # noqa: E402
+CACHE_DIR = _chemins.DONNEES / "momentum_cache"
 REQUIRED = ["Open", "High", "Low", "Close", "Volume"]
 _MAX_RETRY = 3
 

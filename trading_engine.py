@@ -47,8 +47,9 @@ MAX_POSITION_PCT     = 0.10   # Max 10% sur un seul titre
 MAX_SECTOR_POSITIONS = 3      # Max 3 positions par secteur
 
 # Fichier de log des trades
-TRADE_LOG_FILE = os.path.join(os.path.dirname(__file__), "trade_log.json")
-AUTO_TRADE_FILE = os.path.join(os.path.dirname(__file__), "auto_trade.json")
+from exploitation import chemins as _chemins  # noqa: E402
+TRADE_LOG_FILE = str(_chemins.fichier_etat_racine("trade_log.json"))
+AUTO_TRADE_FILE = str(_chemins.fichier_etat_racine("auto_trade.json"))
 
 # Le log ne contient que 100 entrées (~30 Ko). Au-delà de 5 Mo le fichier est
 # forcément corrompu/emballé (incident du 16/06 : 11 Go → MemoryError au json.load
@@ -115,6 +116,17 @@ def get_orders(status="all", limit=20):
     return r.json()
 
 
+def _refuser_si_arret(ticker: str, side: str) -> None:
+    """Interrupteur d'arrêt (exploitation/interrupteur.py) : aucun ACHAT tant
+    qu'il est actif ; les ventes (sorties) restent permises."""
+    if str(side).lower() != "buy":
+        return
+    from exploitation import interrupteur
+    arret = interrupteur.raison_arret()
+    if arret:
+        raise RuntimeError(f"Achat {ticker} refusé — interrupteur d'arrêt actif ({arret})")
+
+
 def place_order(ticker: str, side: str, notional: float,
                 stop_loss: float, take_profit: float,
                 price: float | None = None) -> dict:
@@ -124,6 +136,7 @@ def place_order(ticker: str, side: str, notional: float,
     notional : montant en dollars à investir
     price    : prix connu (évite un double fetch si déjà récupéré par l'appelant)
     """
+    _refuser_si_arret(ticker, side)
     # Utiliser le prix fourni ou le récupérer si absent
     if price is None:
         try:
@@ -171,6 +184,7 @@ def place_simple_order(ticker: str, side: str, notional: float) -> dict:
     Utilisé pour le DCA passif (accumulation ETF) : un stop -8% n'aurait pas
     de sens sur une poche d'accumulation long terme.
     """
+    _refuser_si_arret(ticker, side)
     payload = {
         "symbol":        ticker,
         "side":          side,

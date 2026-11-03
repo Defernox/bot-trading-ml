@@ -28,8 +28,9 @@ from typing import Optional
 log = logging.getLogger("positions_book")
 
 ROOT = Path(__file__).resolve().parent.parent
-BOOK_FILE = ROOT / "data" / "ml_positions.json"
-ML_TRADES_FILE = ROOT / "logs" / "ml_trades.json"
+from exploitation import chemins as _chemins  # noqa: E402
+BOOK_FILE = _chemins.DONNEES / "ml_positions.json"
+ML_TRADES_FILE = _chemins.JOURNAUX / "ml_trades.json"
 
 _LIVE_ENTRY_STATUSES = {"submitted", "accepted", "new", "filled", "pending_new",
                         "partially_filled", "executed"}

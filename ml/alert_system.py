@@ -17,7 +17,6 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Optional
 
 import http_client
@@ -25,7 +24,8 @@ import requests
 
 log = logging.getLogger("alert_system")
 
-_ML_SIGNAL_LOG = Path(__file__).parent.parent / "data" / "ml_signals.json"
+from exploitation import chemins as _chemins  # noqa: E402
+_ML_SIGNAL_LOG = _chemins.DONNEES / "ml_signals.json"
 _ML_SIGNAL_LOG.parent.mkdir(exist_ok=True)
 
 def _log_ml_signal(entry: dict) -> None:

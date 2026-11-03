@@ -611,3 +611,21 @@ forex_sizing 9 · ibkr_monitor 7 · ibkr_symbols 7 · ibkr_tick 6 · market_data
 market_regime 16 · ml_model 18 · portfolio_tracker 26 · position_normalize 6 · risk_manager 32
 single_instance 4 · stream_symbols 10 · whale_tracker 17
 ```
+
+## Exploitation serveur (branche serveur-paper, 11/2026)
+Objectif : ml_bot 24 h/24 sur le portable Ubuntu « dreamjob », en Docker, paper uniquement.
+Paquet `exploitation/` = plomberie, aucune règle de stratégie :
+- `chemins.py` : DOSSIER_DONNEES / DOSSIER_MODELES / DOSSIER_JOURNAUX (défauts = data/, models/,
+  logs/). Les constantes des modules (MODELS_DIR, BOOK_FILE, TRADE_LOG_FILE…) en dérivent.
+- `reglages.py` : MODE_TRADING (paper défaut) ; live REFUSÉ sans CONFIRMER_LIVE=oui ; ALPACA_MODE
+  ne peut pas le contredire ; IB_HOST/IB_PORT/IB_CLIENT_ID (repli IBKR_*).
+- `journaux.py` : stdout, une ligne par événement, « UTC | NY | PAR », secrets masqués.
+- `interrupteur.py` : fichier <DONNEES>/STOP ou ARRET_ENTREES=oui → aucune entrée (signaux, DCA),
+  sorties et protections continuent. Défense en profondeur dans execute_signal + trading_engine.
+- `battement.py` : <DONNEES>/battement réécrit à chaque tour ; healthcheck
+  `python -m exploitation.battement --age-max 600`.
+- `planning.py` : cycle de décision à l'intervalle (5 min) OU dès l'ouverture d'Euronext/NYSE ;
+  fenêtre d'entraînement de nuit (ENTRAINEMENT_HEURE, Paris, 3 h).
+- IBKRBroker : reconnexion 5 s → 120 s max, état relu au retour (reqAllOpenOrders + positions),
+  compte réel refusé en paper (numéro ne commençant pas par « D »).
+- ml_bot : boucle rapide BOUCLE_RAPIDE_S (30 s) ; SIGTERM → arrêt propre en fin de tour.
