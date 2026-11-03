@@ -53,6 +53,7 @@ from exploitation import (                             # noqa: E402
     battement, chemins, empreinte, interrupteur, journaux, planning, reglages,
 )
 from exploitation.limites import GardeFous, Limites     # noqa: E402
+from exploitation.telegram import EcouteCommandes, Telegram  # noqa: E402
 from ml import strategy as strat                       # noqa: E402
 from ml.alert_system       import MLAlertSystem        # noqa: E402
 from ml.data_pipeline      import DataPipeline, data_health  # noqa: E402
@@ -76,6 +77,19 @@ _MAX_PRICE_GAP = 0.25
 _CORR_WINDOW = 120
 # Vérification des protections chez le broker : au plus toutes les 30 min / titre
 _PROTECTION_CHECK_S = 1800
+
+
+PARIS = planning.PARIS
+
+
+def _duree(secondes: float) -> str:
+    """1234 s → « 20 min » ; 7500 s → « 2 h 05 »."""
+    m = int(secondes // 60)
+    return f"{m} min" if m < 60 else f"{m // 60} h {m % 60:02d}"
+
+
+def _heure_reglee(variable: str, defaut: str):
+    return planning.heure_entrainement(os.getenv(variable, "") or defaut)
 
 
 # ── Logging ────────────────────────────────────────────────────────────────────
@@ -132,6 +146,15 @@ class MLBot:
     _forcer_cycle: bool = False         # cycle immédiat (retour de connexion IBKR)
     _arret_actif: Optional[str] = None  # dernière raison d'arrêt des entrées vue
     garde_fous: Optional[GardeFous] = None   # limites dures (exploitation/limites.py)
+    # Alertes d'exploitation
+    ALERTE_IBKR_S: int = 300            # coupure IBKR signalée au-delà de 5 min…
+    RAPPEL_IBKR_S: int = 3600           # … puis rappel toutes les heures
+    _ibkr_alerte_a: Optional[float] = None   # durée de coupure au dernier message
+    _ibkr_coupure_max: float = 0.0
+    _ibkr_compte_signale: bool = False
+    _ecoute: Optional[EcouteCommandes] = None
+    _heure_resume = planning.heure_entrainement("22:30")   # RESUME_HEURE (Paris)
+    _heure_rappel = planning.heure_entrainement("19:00")   # RAPPEL_DIMANCHE_HEURE (Paris)
 
     TRADE_IBKR:           bool  = True  # ✅ exécution IBKR (actions EU) validée en live
                                          # (tick Euronext arrondi + routage SMART → ordres remplis).
@@ -167,7 +190,7 @@ class MLBot:
         self.risk       = RiskManager(config_path)
         self.engine     = ExecutionEngine()
         self.tracker    = PortfolioTracker(config_path)
-        self.alerts     = MLAlertSystem()
+        self.alerts     = MLAlertSystem(simulation=dry_run)
         self.book       = PositionsBook()
 
         # État interne
@@ -188,6 +211,8 @@ class MLBot:
         self.TICK_S = int(os.getenv("BOUCLE_RAPIDE_S", "") or self.TICK_S)
         self._heure_entrainement = planning.heure_entrainement(os.getenv("ENTRAINEMENT_HEURE", ""))
         self.garde_fous = GardeFous(Limites.depuis_env())
+        self._heure_resume = _heure_reglee("RESUME_HEURE", "22:30")
+        self._heure_rappel = _heure_reglee("RAPPEL_DIMANCHE_HEURE", "19:00")
         self._reconcilies: set[str] = set()     # courtiers réconciliés depuis le (re)démarrage
 
     # ── Démarrage ─────────────────────────────────────────────────────────
@@ -204,11 +229,16 @@ class MLBot:
                  f"| coupe-circuit DD {p.max_drawdown_stop:.0%}")
         self._log_empreinte_modeles()
 
+        e = empreinte.empreinte_modeles(MODELS_DIR)
         self.alerts.bot_started({
-            "dry_run":      self.dry_run,
-            "scan_interval": f"{self.SCAN_INTERVAL_SEC}s",
-            "min_prob":     f"{p.min_probability:.0%}",
+            "Mode": "SIMULATION (aucun ordre envoyé)" if self.dry_run else "PAPER (ordres sur les comptes paper)",
+            "Décisions": f"toutes les {self.SCAN_INTERVAL_SEC // 60} min et à l'ouverture des marchés",
+            "Seuil d'entrée": f"probabilité ≥ {p.min_probability:.0%}",
+            "Limites": self.garde_fous.limites.resume() if self.garde_fous else "—",
+            "Modèles": (f"{e['n']} (empreinte {e['empreinte']})" if e["n"]
+                        else "aucun — entraînement au premier cycle"),
         })
+        self._demarrer_commandes()
 
         self._running = True
 
@@ -240,6 +270,8 @@ class MLBot:
             self.alerts.bot_stopped(f"Erreur fatale : {e}")
             raise
         finally:
+            if self._ecoute is not None:
+                self._ecoute.arreter()
             ib = getattr(self.engine, "_ibkr", None)
             if ib is not None:
                 try:
@@ -264,6 +296,7 @@ class MLBot:
                 self.engine.ibkr.connect()       # no-op si connecté ; essais espacés sinon
             except Exception as e:
                 log.debug(f"[IBKR] indisponible : {e}")
+            self._surveiller_ibkr()
         if self._forcer_cycle or planning.cycle_du(now, self._dernier_cycle, self.SCAN_INTERVAL_SEC):
             self._forcer_cycle = False
             self._dernier_cycle = now
@@ -271,6 +304,8 @@ class MLBot:
             self._run_cycle(universes)
             battement.battre(f"cycle {self.iteration} terminé")
         self._entrainement_nocturne(universes, now)
+        self._resume_quotidien(now)
+        self._rappel_dimanche(now)
 
     def _attendre(self, secondes: float) -> None:
         """Attente par tranches d'une seconde : un arrêt demandé (SIGTERM de
@@ -291,8 +326,13 @@ class MLBot:
             if raison:
                 log.warning(f"⏸ Interrupteur d'arrêt ACTIF ({raison}) — aucune nouvelle entrée, "
                             f"surveillance et protection des positions maintenues")
+                self._system_alert("⏸ Interrupteur d'arrêt actif",
+                                   f"Plus aucune nouvelle entrée ({raison}). Les positions "
+                                   f"ouvertes restent surveillées et protégées.\n"
+                                   f"Reprise, sur le serveur : docker compose exec bot rm /data/STOP")
             elif self._arret_actif:
                 log.info("▶ Interrupteur d'arrêt levé — entrées de nouveau permises")
+                self._system_alert("▶ Interrupteur d'arrêt levé", "Les entrées sont de nouveau permises.")
             self._arret_actif = raison
         return raison
 
@@ -332,11 +372,171 @@ class MLBot:
 
     def _system_alert(self, title: str, message: str) -> None:
         try:
-            from discord_alert import send_custom_alert
-            send_custom_alert(alert_type="SYSTEME", title=title, message=message,
-                              color="yellow")
+            self.alerts.notifier(title, message)
         except Exception as e:
             log.debug(f"Alerte système non envoyée : {e}")
+
+    # ── Alertes d'exploitation (Telegram) ─────────────────────────────────
+
+    def _surveiller_ibkr(self) -> None:
+        """Coupure IBKR > 5 min → alerte, puis rappel horaire ; retour → alerte.
+        Le redémarrage quotidien (1-2 min) ne déclenche rien."""
+        ib = getattr(self.engine, "_ibkr", None)
+        if ib is None:
+            return
+        if getattr(ib, "compte_refuse", None):
+            if not self._ibkr_compte_signale:
+                self._ibkr_compte_signale = True
+                self._system_alert("🚫 Compte IBKR réel refusé",
+                                   f"La passerelle sert un compte réel ({ib.compte_refuse}) alors que "
+                                   f"le bot est en paper : IBKR coupé jusqu'au redémarrage du bot. "
+                                   f"Vérifier TWS_USERID dans le .env (identifiant PAPER).")
+            return
+        coupure = ib.coupure_s()
+        if coupure is None:
+            if self._ibkr_alerte_a is not None:
+                self._system_alert("✅ IBKR reconnecté",
+                                   f"Connexion rétablie après environ {_duree(self._ibkr_coupure_max)}. "
+                                   f"État relu chez IBKR, protections revérifiées.")
+            self._ibkr_alerte_a = None
+            self._ibkr_coupure_max = 0.0
+            return
+        self._ibkr_coupure_max = max(self._ibkr_coupure_max, coupure)
+        if coupure >= self.ALERTE_IBKR_S and (
+                self._ibkr_alerte_a is None or coupure - self._ibkr_alerte_a >= self.RAPPEL_IBKR_S):
+            self._ibkr_alerte_a = coupure
+            self._system_alert("🔌 IBKR injoignable",
+                               f"Pas de connexion à IB Gateway depuis {_duree(coupure)}. Actions "
+                               f"européennes en pause, Alpaca continue, positions protégées par "
+                               f"leurs stops chez IBKR.\nSi IBKR Mobile demande une validation, "
+                               f"accepte-la. Sinon, sur le serveur : docker compose logs ib-gateway")
+
+    def _texte_etat(self, now: Optional[datetime] = None) -> str:
+        """État du bot en quelques lignes (résumé quotidien et commande /etat).
+        Lecture seule : peut être appelé depuis le fil des commandes."""
+        now = now or datetime.now(timezone.utc)
+        lignes = ["Mode : " + ("SIMULATION (aucun ordre envoyé)" if self.dry_run else "PAPER")]
+        gf = self.garde_fous
+        eq = dict(getattr(self, "_broker_equity", {}) or {})
+        lus = set(getattr(self, "_brokers_ok", set()) or set())
+        if gf is not None:
+            ref = dict(gf.etat.get("reference") or {})
+            comptes, base, pnl = [], 0.0, 0.0
+            for b, nom, devise in (("alpaca", "Alpaca", " $"), ("ibkr", "IBKR", "")):
+                v = float(eq.get(b) or 0)
+                if b in lus and b in ref and v > 0 and ref[b] > 0:
+                    base += ref[b]
+                    pnl += v - ref[b]
+                    comptes.append(f"{nom} {v:,.0f}{devise} ({(v - ref[b]) / ref[b]:+.2%})")
+            if base > 0:
+                lignes.append(f"P&L du jour : {pnl / base:+.2%} ({pnl:+,.0f})")
+            if comptes:
+                lignes.append("Comptes : " + " · ".join(comptes))
+            lignes.append(f"Achats aujourd'hui : {gf.etat.get('ordres', 0)} "
+                          f"(limite {gf.limites.ordres_jour})")
+        positions = sorted(self.book.tickers())
+        lignes.append(f"Positions du bot : {len(positions)}"
+                      + (f" — {', '.join(positions)}" if positions else ""))
+        if self.TRADE_IBKR:
+            ib = getattr(self.engine, "_ibkr", None)
+            if ib is not None and ib.is_connected():
+                lignes.append(f"IBKR : connecté ({ib.reconnexions} reconnexion(s) depuis le démarrage)")
+            elif ib is not None and ib.coupure_s():
+                lignes.append(f"IBKR : injoignable depuis {_duree(ib.coupure_s())}")
+            else:
+                lignes.append("IBKR : non connecté")
+        raison = interrupteur.raison_arret()
+        bloque = None
+        if gf is not None:
+            if gf.etat.get("bloque"):
+                bloque = gf.etat["bloque"]
+            elif gf.etat.get("ordres", 0) >= gf.limites.ordres_jour:
+                bloque = "limite d'achats du jour atteinte"
+        if raison:
+            lignes.append(f"Entrées : ⏸ suspendues ({raison})")
+        elif bloque:
+            lignes.append(f"Entrées : 🛑 bloquées jusqu'à demain ({bloque})")
+        else:
+            lignes.append("Entrées : permises")
+        if self._dernier_cycle is not None:
+            lignes.append(f"Dernier cycle : {self._dernier_cycle.astimezone(PARIS):%d/%m %H:%M} (Paris)")
+        return "\n".join(lignes)
+
+    def _une_fois_par_jour(self, nom_fichier: str, jour: str) -> bool:
+        """True (et mémorise) si l'action du jour n'a pas encore été faite —
+        mémoire sur disque : un redémarrage ne renvoie pas le message."""
+        marque = chemins.DONNEES / nom_fichier
+        try:
+            if marque.read_text(encoding="utf-8").strip() == jour:
+                return False
+        except OSError:
+            pass
+        try:
+            marque.parent.mkdir(parents=True, exist_ok=True)
+            marque.write_text(jour, encoding="utf-8")
+        except OSError:
+            pass
+        return True
+
+    def _resume_quotidien(self, now: datetime) -> None:
+        """Du lundi au vendredi, après RESUME_HEURE (Paris, 22:30 = après la
+        clôture de New York) : P&L, positions, achats, état d'IBKR."""
+        local = now.astimezone(PARIS)
+        if local.weekday() >= 5 or local.time() < self._heure_resume:
+            return
+        if not self._une_fois_par_jour("dernier_resume.txt", local.date().isoformat()):
+            return
+        self.alerts.notifier(f"📊 Résumé du {local:%d/%m/%Y}", self._texte_etat(now),
+                             categorie="RESUME", couleur="info", toujours=True)
+
+    def _rappel_dimanche(self, now: datetime) -> None:
+        """Dimanche soir : rappel de la validation IBKR hebdomadaire."""
+        if not self.TRADE_IBKR:
+            return
+        local = now.astimezone(PARIS)
+        if local.weekday() != 6 or local.time() < self._heure_rappel:
+            return
+        if not self._une_fois_par_jour("dernier_rappel.txt", local.date().isoformat()):
+            return
+        ib = getattr(self.engine, "_ibkr", None)
+        if ib is not None and ib.is_connected():
+            texte = ("IBKR est connecté ✓.\nIB Gateway redémarre chaque matin à 7h00. Une fois par "
+                     "semaine, IBKR peut demander une validation : si IBKR Mobile t'envoie une "
+                     "notification de connexion, accepte-la.")
+        else:
+            depuis = ib.coupure_s() if ib is not None else None
+            texte = ("IBKR n'est PAS connecté" + (f" (depuis {_duree(depuis)})" if depuis else "")
+                     + ".\nOuvre IBKR Mobile et valide la connexion en attente. Sans validation, "
+                       "pas d'ordres sur les actions européennes ; Alpaca continue.")
+        self.alerts.notifier("📱 Rappel du dimanche : connexion IBKR", texte,
+                             categorie="RESUME", couleur="info", toujours=True)
+
+    # ── Commandes Telegram (/etat, /stop) ─────────────────────────────────
+
+    def _demarrer_commandes(self) -> None:
+        tg = Telegram.depuis_env()
+        if tg is None or not reglages.oui(os.getenv("TELEGRAM_COMMANDES", "oui")):
+            return
+        self._ecoute = EcouteCommandes(tg, {
+            "/etat": lambda: "📋 État du bot\n" + self._texte_etat(),
+            "/stop": self._commande_stop,
+            "/aide": self._commande_aide,
+        })
+        self._ecoute.demarrer()
+        log.info("Telegram : commandes /etat, /stop et /aide actives")
+
+    def _commande_stop(self) -> str:
+        interrupteur.activer("commande Telegram /stop")
+        return ("⏸ Interrupteur d'arrêt activé : plus aucune nouvelle entrée (effectif sous 30 s). "
+                "Les positions ouvertes restent surveillées et protégées.\n"
+                "Reprise, sur le serveur : docker compose exec bot rm /data/STOP")
+
+    @staticmethod
+    def _commande_aide() -> str:
+        return ("/etat — état du bot (P&L du jour, positions, IBKR)\n"
+                "/stop — plus aucune nouvelle entrée (les positions restent protégées)\n"
+                "La reprise se fait sur le serveur, volontairement : un téléphone perdu ne "
+                "peut pas relancer les achats.")
 
     def _market_open(self, ticker: str) -> bool:
         """Marché du titre ouvert ? (horloge Alpaca pour les US, calendrier pour IBKR)."""
@@ -1235,16 +1435,14 @@ class MLBot:
     def _notify_regime_change(self, prev: str, regime: dict) -> None:
         """Alerte Discord+dashboard quand le régime VIX change (stress↔normal…)."""
         try:
-            from discord_alert import send_custom_alert
-            colors = {"normal": "green", "stress": "yellow", "crise": "red"}
-            send_custom_alert(
-                alert_type="MARCHE",
-                title=f"📊 Régime marché : {prev.upper()} → {regime['regime'].upper()}",
-                message=(f"VIX {regime['vix']}. "
-                         + ("Aucune nouvelle entrée (stops gérés)." if not regime["allow_new"]
-                            else f"Seuil prob +{regime['prob_bonus']:.0%}, tailles ×{regime['size_mult']}."
-                            if regime["prob_bonus"] else "Comportement standard rétabli.")),
-                color=colors.get(regime["regime"], "yellow"),
+            couleurs = {"normal": "info", "stress": "warning", "crise": "critical"}
+            self.alerts.notifier(
+                f"📊 Régime marché : {prev.upper()} → {regime['regime'].upper()}",
+                (f"VIX {regime['vix']}. "
+                 + ("Aucune nouvelle entrée (stops gérés)." if not regime["allow_new"]
+                    else f"Seuil prob +{regime['prob_bonus']:.0%}, tailles ×{regime['size_mult']}."
+                    if regime["prob_bonus"] else "Comportement standard rétabli.")),
+                categorie="MARCHE", couleur=couleurs.get(regime["regime"], "warning"),
             )
         except Exception as e:
             log.debug(f"Alerte régime non envoyée : {e}")
@@ -1354,15 +1552,13 @@ class MLBot:
         self._DCA_STAMP.parent.mkdir(exist_ok=True)
         self._DCA_STAMP.write_text(today.isoformat())
         try:
-            from discord_alert import send_custom_alert
             total_placed = sum(a for _, a in placed)
-            send_custom_alert(
-                alert_type="ML",
-                title=f"🧺 DCA passif : ${total_placed:,.0f} réparti",
-                message=(f"{', '.join(f'{s} ${a:,.0f}' for s, a in placed)}. "
-                         f"Poche passive {passive_val/total:.1%} → cible {target:.0%}, "
-                         f"régime {regime['regime']}, 1 tranche / {min_days} j."),
-                color="blue",
+            self.alerts.notifier(
+                f"🧺 DCA passif : ${total_placed:,.0f} réparti",
+                (f"{', '.join(f'{s} ${a:,.0f}' for s, a in placed)}. "
+                 f"Poche passive {passive_val/total:.1%} → cible {target:.0%}, "
+                 f"régime {regime['regime']}, 1 tranche / {min_days} j."),
+                categorie="ORDRE", couleur="info",
             )
         except Exception:
             pass

@@ -1,7 +1,11 @@
 """
-ml/alert_system.py — Système d'alertes Discord pour le bot ML
-==============================================================
-Réutilise le canal Discord existant (DISCORD_WEBHOOK_URL).
+ml/alert_system.py — Système d'alertes du bot ML
+=================================================
+Canal : Telegram (TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID, bot distinct de
+DreamJob — exploitation/telegram.py) dès qu'il est configuré ; sinon l'ancien
+webhook Discord (DISCORD_WEBHOOK_URL), en attendant sa suppression.
+En simulation (MLAlertSystem(simulation=True)), chaque message poussé porte
+« 🧪 [SIMULATION] ».
 Formats dédiés :
   - Signal ML (ticker, proba, features importantes)
   - Ordre exécuté (broker, côté, prix, SL, TP)
@@ -16,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -107,6 +112,53 @@ def _send_plain(message: str, username: str = BOT_NAME) -> bool:
         return False
 
 
+# ── Canal Telegram (prioritaire) ──────────────────────────────────────────────
+
+_PREFIXE_SIMULATION = "🧪 [SIMULATION] "
+_simulation: bool = False
+_tg_cache: dict = {}
+
+
+def _telegram():
+    """Client Telegram depuis l'environnement (lu une fois), ou None."""
+    if "tg" not in _tg_cache:
+        from exploitation.telegram import Telegram
+        _tg_cache["tg"] = Telegram.depuis_env()
+        if _tg_cache["tg"] is None and not WEBHOOK_URL:
+            log.warning("Ni Telegram ni Discord configuré — alertes visibles dans les journaux seulement")
+    return _tg_cache["tg"]
+
+
+def _sans_markdown(t) -> str:
+    return re.sub(r"\*\*|`", "", str(t or ""))
+
+
+def _embed_en_texte(embed: dict) -> str:
+    """Embed Discord → texte brut lisible sur téléphone (sans mise en forme,
+    donc sans risque de caractère mal échappé)."""
+    lignes = [_sans_markdown(embed.get("title")).strip()]
+    desc = _sans_markdown(embed.get("description")).strip()
+    if desc:
+        lignes += ["", desc]
+    champs = embed.get("fields") or []
+    if champs:
+        lignes.append("")
+        for f in champs:
+            nom, val = _sans_markdown(f.get("name")).strip(), _sans_markdown(f.get("value")).strip()
+            lignes += [f"{nom} :", val] if "\n" in val else [f"{nom} : {val}"]
+    return "\n".join(lignes).strip()
+
+
+def _pousser(embed: dict) -> bool:
+    """Envoie l'alerte sur Telegram (ou Discord à défaut)."""
+    if _simulation and "SIMULATION" not in str(embed.get("title", "")):
+        embed = dict(embed, title=_PREFIXE_SIMULATION + str(embed.get("title", "")))
+    tg = _telegram()
+    if tg is not None:
+        return tg.envoyer(_embed_en_texte(embed))
+    return _send_embed(embed)
+
+
 # ── Routage temps réel / digest (refonte 17/06) ──────────────────────────────
 # Chaque alerte est TOUJOURS persistée (dashboard + digest horaire). Elle n'est
 # POUSSÉE en direct sur Discord que si sa catégorie est dans notify.realtime_types
@@ -149,7 +201,7 @@ def _route(category: str, embed: dict, *, ticker: str = "", message: str = "",
                 message or embed.get("description", ""),
                 embed.get("color", _COLOR["neutral"]), data)
     if realtime and _realtime_allowed(category):
-        return _send_embed(embed)
+        return _pousser(embed)
     return True   # sinon : vit sur le dashboard + digest horaire
 
 
@@ -184,12 +236,29 @@ class MLAlertSystem:
         alerts.daily_report(metrics_dict, allocation_dict)
     """
 
-    def __init__(self, webhook_url: Optional[str] = None):
-        global WEBHOOK_URL
+    def __init__(self, webhook_url: Optional[str] = None, simulation: bool = False):
+        global WEBHOOK_URL, _simulation
         if webhook_url:
             WEBHOOK_URL = webhook_url
         elif not WEBHOOK_URL:
             WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
+        _simulation = bool(simulation)
+
+    # ── Message libre (système, marché, garde-fous…) ──────────────────────
+
+    def notifier(self, titre: str, message: str, categorie: str = "SYSTEME",
+                 couleur: str = "warning", toujours: bool = False) -> bool:
+        """Alerte simple titre + texte, persistée. Poussée sur le téléphone si
+        sa catégorie est « temps réel » (ORDRE, STOP, SYSTEME — notify.realtime_types)
+        ou si `toujours` (résumé quotidien, rappels)."""
+        embed = {"title": titre, "description": message,
+                 "color": _COLOR.get(couleur, _COLOR["warning"]),
+                 "footer": {"text": f"ML Bot • {_now_str()}"}}
+        log.info(f"[ALERT] {titre} — {message[:160]}")
+        if toujours:
+            _persist_db(categorie, "", titre, message, embed["color"])
+            return _pousser(embed)
+        return _route(categorie, embed, message=message, realtime=True)
 
     # ── Signal ML ─────────────────────────────────────────────────────────
 
@@ -280,7 +349,7 @@ class MLAlertSystem:
 
         color    = _COLOR["buy"] if side == "buy" else _COLOR["sell"]
         emoji    = "✅" if not dry_run else "🧪"
-        dry_tag  = " [DRY-RUN]" if dry_run else ""
+        libelle  = "Ordre simulé [SIMULATION]" if dry_run else "Ordre passé"
         sl_pct   = (sl / entry - 1) if entry > 0 and sl > 0 else 0
         tp_pct   = (tp / entry - 1) if entry > 0 and tp > 0 else 0
 
@@ -301,13 +370,13 @@ class MLAlertSystem:
                        if sl and tp else ".")
                     + (" — simulation, aucun argent réel." if dry_run else ""))
         embed = {
-            "title":       f"{emoji} Ordre exécuté{dry_tag} — {ticker}",
+            "title":       f"{emoji} {libelle} — {ticker}",
             "description": f"Ordre **{side.upper()}** sur **{ticker}** via {broker}\n{en_clair}",
             "color":       color,
             "fields":      fields,
             "footer":      {"text": f"ML Bot • {_now_str()} • Pas un conseil financier"},
         }
-        log.info(f"[ALERT] Ordre exécuté {side} {ticker} @ {entry:.2f}")
+        log.info(f"[ALERT] {libelle} {side} {ticker} @ {entry:.2f}")
         return _route("ORDRE", embed, ticker=ticker,
                       message=f"{side.upper()} {qty}×{ticker} @ ${entry:,.2f}",
                       data=result, realtime=True)
@@ -492,7 +561,7 @@ class MLAlertSystem:
             "footer":      {"text": f"ML Bot • {_now_str()}"},
         }
         log.info(f"[ALERT] Rapport quotidien envoyé | J={day_ret:+.2%} | total={tot_ret:+.2f}%")
-        return _send_embed(embed)
+        return _pousser(embed)
 
     # ── Erreur système ────────────────────────────────────────────────────
 
@@ -537,7 +606,7 @@ class MLAlertSystem:
             "color":       _COLOR["info"],
             "footer":      {"text": f"ML Bot • {_now_str()}"},
         }
-        return _send_embed(embed)
+        return _pousser(embed)
 
     def bot_stopped(self, reason: str = "Arrêt normal") -> bool:
         """Notifie l'arrêt du bot."""
@@ -547,7 +616,7 @@ class MLAlertSystem:
             "color":       _COLOR["neutral"],
             "footer":      {"text": f"ML Bot • {_now_str()}"},
         }
-        return _send_embed(embed)
+        return _pousser(embed)
 
 
 # ── Point d'entrée ─────────────────────────────────────────────────────────────

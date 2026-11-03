@@ -646,3 +646,13 @@ Paquet `exploitation/` = plomberie, aucune règle de stratégie :
   Dépendances du conteneur : `requirements-bot.txt` (42 paquets figés, xgboost-cpu, sans dev).
   `.env` du serveur : modèle `deploiement/.env.example` ; chaque service ne reçoit que SES variables.
   SIMULATION=oui (défaut) = --dry-run. Chien de garde : battement > CHIEN_DE_GARDE_S (1800) → exit 3.
+- Alertes (étape 4) : Telegram, bot DISTINCT de DreamJob (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID).
+  `ml/alert_system._pousser` → Telegram si configuré, sinon Discord (à supprimer en phase 2) ;
+  en simulation, préfixe « 🧪 [SIMULATION] ». Le bot n'importe plus discord_alert.
+  Poussé : ORDRE / STOP / SYSTEME (notify.realtime_types) + résumé 22:30 (lun-ven) + rappel dimanche
+  19:00, avec `notifier(..., toujours=True)`. Régime de marché : dashboard seulement (comme avant).
+  Nouvelles alertes : IBKR coupé > 5 min (puis toutes les heures) et retour, compte réel refusé,
+  interrupteur actif/levé. Commandes (`exploitation/telegram.EcouteCommandes`, getUpdates) :
+  /etat, /stop, /aide — conversation autorisée seulement, messages > 2 min ignorés, file sautée au
+  démarrage ; PAS de reprise par Telegram (volontaire). Jeton jamais journalisé (type/code seulement).
+  Test : `python -m exploitation.telegram`.

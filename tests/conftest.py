@@ -39,8 +39,13 @@ def _isole_fichiers_etat(tmp_path, monkeypatch):
     from exploitation import chemins
     monkeypatch.setattr(chemins, "DONNEES", tmp_path / "donnees")
     monkeypatch.setattr(chemins, "JOURNAUX", tmp_path / "journaux")
-    for var in ("ARRET_ENTREES", "MODE_TRADING", "CONFIRMER_LIVE", "ENTRAINEMENT_HEURE"):
+    for var in ("ARRET_ENTREES", "MODE_TRADING", "CONFIRMER_LIVE", "ENTRAINEMENT_HEURE",
+                "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "SIMULATION"):
         monkeypatch.delenv(var, raising=False)
+    # Alertes : jamais de vrai Telegram depuis un test (client mis en cache vide)
+    import ml.alert_system as _alertes
+    monkeypatch.setattr(_alertes, "_tg_cache", {"tg": None})
+    monkeypatch.setattr(_alertes, "_simulation", False)
 
 
 @pytest.fixture
