@@ -11,6 +11,15 @@ Toutes les commandes se tapent dans **Git Bash**, sur ton PC, sauf l'étape 3
 > **Ne colle jamais un mot de passe, une clé ou un jeton dans une conversation.**
 > Ils vont uniquement dans `/opt/trading/.env`, sur le serveur (étape 4).
 
+**Avant de commencer**, une vérification du serveur :
+
+```bash
+ssh ubuntu@dreamjob "uname -m && df -h / | tail -1 && free -h | head -2"
+```
+
+Attendu : `x86_64` (l'image du bot est prévue pour ce processeur), au moins
+5 Go libres sur `/`, et la mémoire disponible (DreamJob tourne déjà).
+
 ---
 
 ## Étape 1 — Côté IBKR (navigateur, Portail client)
