@@ -168,14 +168,14 @@ Attendu : `Mode PAPER`, `SIMULATION : aucun ordre ne sera envoyé`, la version, 
 **4. Signal de vie à jour**
 
 ```bash
-ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose exec bot python -m exploitation.battement"
+ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose exec -T bot python -m exploitation.battement"
 ```
 Attendu : `dernier battement il y a N s`, avec N inférieur à 60.
 
 **5. Telegram** : sur ton téléphone, le message `🧪 [SIMULATION] 🚀 ML Bot démarré` est arrivé. Envoie `/etat` au bot : il répond avec son état. Si rien n'arrive, test de Telegram seul :
 
 ```bash
-ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose exec bot python -m exploitation.telegram"
+ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose exec -T bot python -m exploitation.telegram"
 ```
 Attendu : `message de test envoyé`, et le message sur ton téléphone.
 
@@ -230,13 +230,13 @@ sont conservés.
 **Arrêter les achats** sans rien couper : `/stop` sur Telegram, ou
 
 ```bash
-ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose exec bot touch /data/STOP"
+ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose exec -T bot touch /data/STOP"
 ```
 
 Reprise (uniquement depuis le serveur, volontairement) :
 
 ```bash
-ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose exec bot rm /data/STOP"
+ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose exec -T bot rm /data/STOP"
 ```
 
 **Tout arrêter** (les positions gardent leurs stops chez les courtiers) :
