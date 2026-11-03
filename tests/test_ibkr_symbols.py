@@ -12,7 +12,7 @@ try:
 except Exception:
     _OK = False
 
-pytestmark = pytest.mark.skipif(not _OK, reason="ib_insync/IBKRBroker indisponible")
+pytestmark = pytest.mark.skipif(not _OK, reason="ib_async/IBKRBroker indisponible")
 
 
 class FakeContract:

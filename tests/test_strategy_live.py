@@ -264,7 +264,7 @@ class TestExecution:
     def test_ibkr_reconnect_backoff(self):
         from ml import execution_engine as ee
         if not ee.IB_AVAILABLE:
-            pytest.skip("ib_insync absent")
+            pytest.skip("ib_async absent")
         b = ee.IBKRBroker()
         b.ib = MagicMock()
         b.ib.isConnected.return_value = False

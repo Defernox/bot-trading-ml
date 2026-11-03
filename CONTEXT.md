@@ -9,7 +9,7 @@ Clés data TOUTES actives : FRED, NewsAPI, FMP, Alpha Vantage, Polygon (vérif :
 - Python 3.14 / Windows / `C:\Users\maxim\market_agent\` — venv : `venv\Scripts\python.exe`
 - FastAPI + uvicorn dashboard → `http://localhost:8000` (Bootstrap 5 + Chart.js, thème terminal, **temps réel 8 s**)
 - Alpaca paper (actions US, bracket orders, qty entière) + WebSocket IEX (30 symboles max)
-- IBKR paper via ib_insync 0.9.86 + IB Gateway port 4002 (actions EU ; forex prêt mais désactivé)
+- IBKR paper via ib_async 2.1.0 (suite d'ib_insync, archivé) + IB Gateway port 4002 (actions EU ; forex prêt mais désactivé)
 - XGBoost + RandomForest, Kelly (fraction 0.25), walk-forward CV
 - Discord webhook (alertes) + bot Discord interactif (Ollama llama3.2 local)
 - `ta` lib (PAS pandas-ta — incompat 3.14), yfinance, Finnhub (insiders/prix)
@@ -291,9 +291,10 @@ Données, exécution, brokers, journaux = plomberie, à ne plus toucher pour une
 - **Compta multi-compte unifiée** : capital total = Alpaca equity + IBKR NetLiquidation ; sizing
   par broker sur le CAPITAL du compte (ordre US → Alpaca, ordre EU → IBKR ~1 M$).
 
-## Multi-broker IBKR (ib_insync) — points clés
-- **Python 3.14** : créer une boucle asyncio AVANT d'importer ib_insync (eventkit get_event_loop).
-  Fait dans ibkr_account.py ET ml/execution_engine.py (`except Exception`, pas ImportError).
+## Multi-broker IBKR (ib_async) — points clés
+- ib_async (migration 11/2026) s'importe sans bricolage de boucle ; un THREAD (dashboard) doit
+  quand même créer sa boucle avant de se connecter (`_ensure_event_loop` d'ibkr_account.py).
+  ib_async 2.1.0 impose tzdata < 2026 (lock : tzdata==2025.3).
 - Dashboard : appeler IBKR via `asyncio.to_thread(ibkr_account.get_account)` — PAS d'import direct
   dans la boucle uvicorn. Thread de fond garde le cache chaud (route non bloquante), timeout 4s + backoff.
 - clientId : **9** (dashboard/ibkr_account) vs **1** (bot/execution_engine) — distincts obligatoire.
@@ -569,7 +570,7 @@ et vendait tout actif hors cible à chaque rééquilibrage (conflit inter-strat�
 - Alpaca free IEX : max 30 symboles WebSocket (sinon 405)
 - launch_bot.bat : DOIT appeler `venv\Scripts\python.exe` (pas `python` → Store/global sans deps)
 - Clôture : ne tenter QUE marché ouvert (sinon Alpaca 403) ; annuler les ordres bracket avant
-- ib_insync verbeux → loggers passés en WARNING (sinon logs énormes)
+- ib_async verbeux → loggers passés en WARNING (sinon logs énormes)
 - **FMP comptes récents : endpoints /stable/ UNIQUEMENT** (les /api/v3/ historiques → 403)
 - Séries FRED : peuvent avoir des trous (oct. 2025) → YoY par date, pas par index ; NAPM n'existe plus
 

@@ -10,10 +10,10 @@ Robustesse :
   - clientId dédié (9 par défaut) pour ne PAS entrer en conflit avec le bot
     de trading (clientId 1) — IBKR exige un id unique par connexion.
   - Cache TTL (60 s) : évite de se reconnecter à chaque requête dashboard.
-  - Verrou : une seule connexion IBKR à la fois (ib_insync n'est pas réentrant).
+  - Verrou : une seule connexion IBKR à la fois (ib_async n'est pas réentrant).
   - Ne lève JAMAIS : retourne {"connected": False, ...} en cas de souci.
-  - Workaround Python 3.14 : crée une boucle asyncio avant d'importer ib_insync
-    (eventkit appelle get_event_loop() à l'import, cassé sur 3.14).
+  - Crée une boucle asyncio dans le thread courant avant de se connecter
+    (appelé depuis un thread du dashboard, qui n'en a pas).
 
 Usage (dashboard) :
     import ibkr_account
@@ -74,7 +74,7 @@ def _contract_to_ticker(contract) -> str:
 def _query_ibkr() -> dict:
     """Connexion → lecture compte+positions → déconnexion. Peut lever."""
     _ensure_event_loop()
-    from ib_insync import IB
+    from ib_async import IB
 
     ib = IB()
     ib.connect(IBKR_HOST, IBKR_PORT, clientId=DASH_CLIENT_ID, timeout=_CONNECT_TIMEOUT)
@@ -225,10 +225,10 @@ def get_account(force: bool = False) -> dict:
 
 
 def is_available() -> bool:
-    """True si ib_insync est importable (sans tenter de se connecter)."""
+    """True si ib_async est importable (sans tenter de se connecter)."""
     try:
         _ensure_event_loop()
-        import ib_insync  # noqa: F401
+        import ib_async  # noqa: F401
         return True
     except Exception:
         return False

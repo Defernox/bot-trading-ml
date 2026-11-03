@@ -83,8 +83,8 @@ def _setup_logging(level: str = "INFO") -> None:
             logging.FileHandler(ROOT / "logs" / "ml_bot.log", encoding="utf-8"),
         ],
     )
-    # Réduire le bruit : ib_insync dumpe chaque ordre/statut en INFO (logs énormes)
-    for noisy in ("ib_insync", "ib_insync.wrapper", "ib_insync.client", "ib_insync.ib"):
+    # Réduire le bruit : ib_async dumpe chaque ordre/statut en INFO (logs énormes)
+    for noisy in ("ib_async", "ib_async.wrapper", "ib_async.client", "ib_async.ib"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 

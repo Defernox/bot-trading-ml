@@ -13,7 +13,7 @@ Routing automatique :
 Prérequis IBKR :
   - IB Gateway ou TWS lancé en local
   - API activée dans les paramètres (port 4002 paper / 4001 live)
-  - pip install ib_insync
+  - pip install ib_async
 
 Variables d'environnement :
   ALPACA_API_KEY, ALPACA_SECRET_KEY, ALPACA_MODE
@@ -53,31 +53,16 @@ def _client_order_id(ticker: str, kind: str = "entry") -> str:
     return f"ml-{kind}-{ticker}-{stamp}-{uuid.uuid4().hex[:6]}"
 
 # ── IBKR : import optionnel ────────────────────────────────────────────────────
-# eventkit (dépendance ib_insync) appelle get_event_loop() à l'import,
-# ce qui lève RuntimeError en Python 3.12+ si aucune boucle n'existe.
+# ib_async = suite maintenue d'ib_insync (archivé depuis 2024), même API.
 try:
-    import asyncio as _asyncio
-    try:
-        _asyncio.get_event_loop()
-    except RuntimeError:
-        _asyncio.set_event_loop(_asyncio.new_event_loop())
-
-    # Workaround Python 3.14 : eventkit (dépendance d'ib_insync) appelle
-    # asyncio.get_event_loop() à l'import, ce qui lève RuntimeError sur 3.14
-    # s'il n'y a pas de boucle. On en crée une avant l'import.
-    import asyncio as _asyncio
-    try:
-        _asyncio.get_event_loop()
-    except RuntimeError:
-        _asyncio.set_event_loop(_asyncio.new_event_loop())
-    from ib_insync import (
+    from ib_async import (
         IB, Stock, Forex, Contract,
         MarketOrder, LimitOrder, StopOrder,
     )
     IB_AVAILABLE = True
-except Exception as _e:   # ImportError OU RuntimeError (boucle asyncio)
+except Exception as _e:
     IB_AVAILABLE = False
-    log.warning("ib_insync non disponible — IBKR désactivé (%s). pip install ib-insync", _e)
+    log.warning("ib_async non disponible — IBKR désactivé (%s). pip install ib_async", _e)
 
 
 # ── Broker abstrait ────────────────────────────────────────────────────────────
@@ -344,7 +329,7 @@ class AlpacaBroker(BrokerBase):
 
 class IBKRBroker(BrokerBase):
     """
-    Broker Interactive Brokers via ib_insync.
+    Broker Interactive Brokers via ib_async.
     Nécessite IB Gateway ou TWS en cours d'exécution.
 
     Configuration dans .env :
@@ -356,7 +341,7 @@ class IBKRBroker(BrokerBase):
     def __init__(self):
         if not IB_AVAILABLE:
             raise ImportError(
-                "ib_insync non installé. Exécuter : pip install ib-insync\n"
+                "ib_async non installé. Exécuter : pip install ib_async\n"
                 "IB Gateway ou TWS doit être actif sur le port configuré."
             )
 

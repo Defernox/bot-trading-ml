@@ -65,8 +65,8 @@ def setup_logging(process_name: str) -> logging.Logger:
             sh.setFormatter(fmt)
             root.addHandler(sh)
 
-    # Bibliothèques bavardes → WARNING (cf. piège ib_insync dans CONTEXT.md)
-    for noisy in ("urllib3", "peewee", "yfinance", "ib_insync", "asyncio",
+    # Bibliothèques bavardes → WARNING (cf. piège ib_async dans CONTEXT.md)
+    for noisy in ("urllib3", "peewee", "yfinance", "ib_async", "asyncio",
                   "websockets", "httpx"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 

@@ -37,7 +37,7 @@ OK_STATUSES = {"submitted", "presubmitted", "pendingsubmit"}
 
 def main() -> int:
     from ml.execution_engine import IBKRBroker
-    from ib_insync import LimitOrder, StopOrder
+    from ib_async import LimitOrder, StopOrder
     from datetime import datetime
 
     print("=" * 60)

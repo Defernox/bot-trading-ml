@@ -13,7 +13,7 @@ try:
 except Exception:
     _OK = False
 
-pytestmark = pytest.mark.skipif(not _OK, reason="ib_insync indisponible")
+pytestmark = pytest.mark.skipif(not _OK, reason="ib_async indisponible")
 
 
 # Table d'incréments réelle d'Euronext (extrait, rule 1874)
@@ -28,7 +28,7 @@ _EURONEXT_RULE = [
 
 
 class _FakeIB:
-    """Mock minimal d'ib_insync pour tester la logique d'arrondi."""
+    """Mock minimal d'ib_async pour tester la logique d'arrondi."""
     def reqContractDetails(self, contract):
         return [SimpleNamespace(marketRuleIds="1874,1874,1943")]
     def reqMarketRule(self, rid):
