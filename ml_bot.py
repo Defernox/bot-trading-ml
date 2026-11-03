@@ -88,6 +88,14 @@ def _duree(secondes: float) -> str:
     return f"{m} min" if m < 60 else f"{m // 60} h {m % 60:02d}"
 
 
+def _version() -> str:
+    """Version déployée (fichier VERSION écrit par deploiement/deployer.sh)."""
+    try:
+        return (ROOT / "VERSION").read_text(encoding="utf-8").strip() or "inconnue"
+    except OSError:
+        return "dépôt local (pas de fichier VERSION)"
+
+
 def _heure_reglee(variable: str, defaut: str):
     return planning.heure_entrainement(os.getenv(variable, "") or defaut)
 
@@ -235,6 +243,7 @@ class MLBot:
             "Décisions": f"toutes les {self.SCAN_INTERVAL_SEC // 60} min et à l'ouverture des marchés",
             "Seuil d'entrée": f"probabilité ≥ {p.min_probability:.0%}",
             "Limites": self.garde_fous.limites.resume() if self.garde_fous else "—",
+            "Version": _version(),
             "Modèles": (f"{e['n']} (empreinte {e['empreinte']})" if e["n"]
                         else "aucun — entraînement au premier cycle"),
         })
@@ -1683,6 +1692,7 @@ def main() -> None:
     log.info(f"Mode {mode.upper()} | IBKR {cx.host}:{cx.port} (clientId {cx.client_id}) | "
              f"données {chemins.DONNEES} | modèles {chemins.MODELES} | journaux d'ordres {chemins.JOURNAUX}")
     log.info(f"Limites dures : {limites.resume()}")
+    log.info(f"Version : {_version()}")
     # SIMULATION=oui (1er déploiement) : tout est calculé, AUCUN ordre envoyé
     dry_run = args.dry_run or reglages.oui(os.getenv("SIMULATION"))
     if dry_run:

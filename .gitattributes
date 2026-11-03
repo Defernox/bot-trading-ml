@@ -1,0 +1,9 @@
+# Ce qui s'exécute ou se lit sur le serveur Linux garde des fins de ligne LF,
+# même extrait sous Windows (core.autocrlf=true sur le PC) : un script bash en
+# CRLF échoue sur « bash\r », une valeur du .env garderait un « \r » final.
+*.sh                      text eol=lf
+Dockerfile                text eol=lf
+.dockerignore             text eol=lf
+*.yml                     text eol=lf
+requirements-bot.txt      text eol=lf
+deploiement/.env.example  text eol=lf
