@@ -227,6 +227,51 @@ data/  alerts.db · ml_signals.json · portfolio_snapshots.json · whale_holding
 tests/  (252 tests)
 ```
 
+## Noyau diversifié + satellite ML (revue stratégique du 06/11/2026) — LIRE EN PREMIER
+Revue PDF (Downloads, « Revue stratégique du bot de trading, novembre 2026 ») : le ML a un
+signal faible (AUC 0,576 au rejeu) sans avantage démontré → noyau diversifié 92 % + satellite
+ML 8 % jusqu'à nouvelle validation. Le DCA est désactivé (`dca.enabled: false`, code gardé).
+- **Noyau** `ml/noyau.py` (logique pure + état `/data/noyau.json`) appelé par `ml_bot._cycle_noyau`
+  après interrupteur et limites du jour, AVANT le coupe-circuit DD et le filtre VIX du ML.
+  Cibles en % de CHAQUE compte (`noyau.cibles`), tranches lundis 9/16/23/30 nov. (SGOV + DBC
+  entiers à la tranche 1), puis rééquilibrage mensuel bande ±3 pts. Chaque ligne envoyée est
+  notée aussitôt (jamais renvoyée après redémarrage). Jamais de vente hors univers (VT, ML, TTE.PA).
+  Réserve : poche ML non investie + 0,5 %. Achats limités par `LIMITE_POSITION_NOYAU_PCT` (26).
+  Prévisualisation sans ordre : `python -m ml.noyau --plan [--positions fichier.json --date …]`
+  (clientId IBKR 97 = `IB_CLIENT_ID_PLAN`, le bot reste connecté).
+- **IBKR = résident européen, compte en EUR** : ETF US refusés (PRIIPs, erreur 201 constatée
+  le 06/11 par what-if). Lignes UCITS EUR (`noyau.lignes.ibkr`) : SXR8.DE, PANX.PA, BTMA.AS,
+  4GLD.DE, SXRS.DE, XEON.DE, IWDA.AS — `qualifyContracts` à chaque démarrage, contrat non
+  résolu = ligne sautée + alerte ; devise de base ≠ EUR = noyau IBKR coupé + alerte.
+- **Régime macro** `ml/regime_macro.py` : brent (Yahoo BZ=F) et taux_10a (FRED DGS10, lag 1)
+  dans `macro_features` (PAS dans les features : `MACRO_COLS` figé). Escalade (Brent>120, VIX≥28,
+  10a>5,25) → cibles défensives, plus d'entrée ML, rééquilibrage immédiat (pendant la montée :
+  ventes + SGOV seulement) ; sortie après 5 séances sous 110/24/5 ; désescalade = Brent<85 sur
+  10 séances ET fichier `/data/desescalade_ok`. Message Telegram à chaque changement.
+- **Satellite ML** (`strategy.sizing`, `strategy.poches`, fonctions pures dans `ml/strategy.py`,
+  mêmes appels live/backtest) : xgb et logit (`MLModel(model_type="logit")` = pipeline du rejeu),
+  4 % chacun PAR COMPTE, 2 positions max, quart de Kelly réel (gains/pertes du rejeu) plafonné
+  à 2 % ; un titre signalé par les deux → une position, au modèle de plus forte proba (repli
+  sur l'autre si sa poche est pleine). Position > 1,25 × plafond → ramenée au plafond, stop et
+  objectif reposés aux mêmes prix (`ExecutionEngine.reduire_position`). Registre : champs
+  `modele` et `qty_commandee` (recalage des remplissages partiels). `min_cash_reserve: 0`.
+- **Migration unique** (`ml_bot._migrer`, tracée dans noyau.json) : GLD et PANX.PA → noyau
+  (stops annulés, retirés du registre), autres positions ML → xgb, AVGO 6 → 9.
+- **Rejeu du mémoire intact** : sans les sections `sizing`/`poches`, `RiskManager.size_position`
+  garde Kelly 6/4 + plancher ; les features relatives (`strategy.features.relatives`, false)
+  n'apparaissent que si l'option est vraie ET qu'un contexte est fourni (le rejeu n'en fournit
+  pas). Preuve : `tests/test_non_regression.py` (empreinte figée AVANT les changements) + rejeu
+  complet relancé le 06/11 sur une copie : résultats identiques (comparer en numérique : `cmp`
+  signale des fichiers différents à cause des fins de ligne).
+- **Journal** `/data/journal_signaux.csv` (signaux ≥ seuil, exécutés ou non, motif) et
+  `/data/journal_previsions.csv` (toutes les probas, pour l'AUC) ; maturité à 5 séances (excès sur
+  l'univers us_stocks / cac40). **Rapport** mensuel Telegram (premier cycle du mois) et `/rapport` :
+  P&L par poche (`/data/poches_flux.csv`, P&L = valeur + ventes − achats), écart aux cibles,
+  excès moyen IC 95 % bootstrap, AUC. `/rapport` ne lit que des fichiers (fil Telegram).
+- Features relatives → ré-entraînement automatique (modèle aux colonnes différentes) ; forcer :
+  `docker compose exec bot python -m ml.reentrainer` puis `docker compose restart bot`.
+- Backtest : `python -m ml.backtest --relatives oui|non` (poches + logit + qualité OOS des signaux).
+
 ## Refonte du 28/10/2026 — données fiables + live = backtest (LIRE AVANT DE TOUCHER AU BOT ML)
 Principe : **changer la stratégie = `ml/strategy.py` + section `strategy:` de config.yaml**.
 Données, exécution, brokers, journaux = plomberie, à ne plus toucher pour une idée de stratégie.

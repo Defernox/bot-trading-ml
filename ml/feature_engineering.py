@@ -16,6 +16,7 @@ Features calculées :
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -33,6 +34,48 @@ def _load_cfg(path: str = "config/config.yaml") -> dict:
     p = Path(__file__).parent.parent / path
     with open(p, encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+# ── Contexte des features relatives ────────────────────────────────────────────
+
+def _dates(index) -> pd.DatetimeIndex:
+    """Index de barres → dates de séance sans fuseau (convention du bot : date UTC)."""
+    idx = pd.DatetimeIndex(index)
+    if idx.tz is not None:
+        idx = idx.tz_convert("UTC").tz_localize(None)
+    return idx.normalize()
+
+
+def _par_date(s: pd.Series) -> pd.Series:
+    s = pd.Series(s.to_numpy(dtype=float), index=_dates(s.index))
+    return s[~s.index.duplicated(keep="last")].sort_index()
+
+
+@dataclass
+class ContexteRelatif:
+    """Références d'un titre pour les features relatives : clôtures de son
+    indice (SPY pour les US, ^FCHI pour le CAC) et son rang centile dans son
+    univers (rendement sur `horizon` séances, le jour même)."""
+    indice: pd.Series
+    rang:   pd.Series
+
+
+def contexte_relatif(ticker: str, indice_close: Optional[pd.Series],
+                     univers_closes: dict[str, pd.Series], horizon: int = 20) -> ContexteRelatif:
+    ind = _par_date(indice_close) if indice_close is not None and len(indice_close) \
+        else pd.Series(dtype=float)
+    cols = {t: _par_date(s) for t, s in univers_closes.items() if s is not None and len(s)}
+    if ticker not in cols:
+        return ContexteRelatif(indice=ind, rang=pd.Series(dtype=float))
+    closes = pd.DataFrame(cols).sort_index()
+    rets = closes / closes.shift(horizon) - 1
+    rang = rets.rank(axis=1, pct=True)[ticker]
+    return ContexteRelatif(indice=ind, rang=rang)
+
+
+def indice_de_reference(ticker: str) -> str:
+    """Indice de référence des features relatives."""
+    return "^FCHI" if ticker.upper().endswith(".PA") else "SPY"
 
 
 # ── Feature Engineering ────────────────────────────────────────────────────────
@@ -68,6 +111,13 @@ class FeatureEngineer:
         "fedfunds", "dxy_momentum_5d",
     ]
 
+    # Features de prix RELATIF (opt-in : strategy.features.relatives, false par
+    # défaut). Ajoutées seulement si l'option est vraie ET qu'un contexte
+    # (indice de référence + univers) est fourni : le rejeu du mémoire, qui
+    # n'en fournit jamais, garde exactement ses features.
+    RELATIVE_COLS: list[str] = ["rel_ret_5d", "rel_ret_20d", "rel_ret_60d", "rang_univers"]
+    RELATIVE_HORIZONS = (5, 20, 60)
+
     def __init__(self, config_path: str = "config/config.yaml"):
         try:
             self.cfg = _load_cfg(config_path)
@@ -75,6 +125,38 @@ class FeatureEngineer:
             self.cfg = {}
         self.forward_days: int  = 5     # horizon de prédiction en jours
         self.signal_threshold: float = 0.01  # rendement minimum pour signal=1
+        feats = ((self.cfg or {}).get("strategy") or {}).get("features") or {}
+        self.relatives: bool = bool(feats.get("relatives", False))
+        self.rang_horizon: int = int(feats.get("rang_horizon", 20))
+
+    # ── Features relatives (indice de référence, rang dans l'univers) ──────
+
+    def _colonnes(self, contexte: Optional["ContexteRelatif"]) -> list[str]:
+        if self.relatives and contexte is not None:
+            return self.FEATURE_COLS + self.RELATIVE_COLS
+        return self.FEATURE_COLS
+
+    def ajouter_relatives(self, feat: pd.DataFrame,
+                          contexte: Optional["ContexteRelatif"]) -> pd.DataFrame:
+        """Rendement du titre moins celui de son indice (5, 20, 60 séances) et
+        rang centile du titre dans son univers. Tout est connu à la clôture de
+        la séance (aucune information future)."""
+        if not self.relatives or contexte is None:
+            return feat
+        out = feat.copy()
+        dates = _dates(out.index)
+        close = out["close"].astype(float)
+        ind = contexte.indice
+        for n in self.RELATIVE_HORIZONS:
+            r_titre = (close / close.shift(n) - 1).to_numpy()
+            r_ind = (ind / ind.shift(n) - 1) if len(ind) else ind
+            r_ind = r_ind.reindex(dates, method="ffill", limit=3).to_numpy() if len(ind) \
+                else np.full(len(out), np.nan)
+            out[f"rel_ret_{n}d"] = r_titre - r_ind
+        rang = contexte.rang
+        out["rang_univers"] = (rang.reindex(dates).to_numpy() if len(rang)
+                               else np.full(len(out), np.nan))
+        return out
 
     # ── Indicateurs techniques ─────────────────────────────────────────────
 
@@ -351,6 +433,7 @@ class FeatureEngineer:
         forward_days: int = 5,
         threshold: float = 0.01,
         ticker: Optional[str] = None,
+        contexte: Optional[ContexteRelatif] = None,
     ) -> tuple[pd.DataFrame, pd.Series]:
         """
         Pipeline complet : OHLCV → features techniques + macro + cible.
@@ -373,14 +456,15 @@ class FeatureEngineer:
         # 1. Indicateurs techniques
         feat = self.compute_technical(df)
 
-        # 2. Features macro
+        # 2. Features macro (+ relatives si l'option est active et le contexte fourni)
         feat = self.merge_macro(feat, macro, ticker=ticker)
+        feat = self.ajouter_relatives(feat, contexte)
 
         # 3. Cible
         feat = self.compute_target(feat, forward_days, threshold)
 
         # 4. Sélection des colonnes disponibles
-        available = [c for c in self.FEATURE_COLS if c in feat.columns]
+        available = [c for c in self._colonnes(contexte) if c in feat.columns]
         X_raw = feat[available + ["y"]].copy()
 
         # 5. Supprimer les lignes avec cible NaN (fin de série)
@@ -417,6 +501,7 @@ class FeatureEngineer:
         macro: Optional[pd.DataFrame] = None,
         fill_values: Optional[pd.Series] = None,
         ticker: Optional[str] = None,
+        contexte: Optional[ContexteRelatif] = None,
     ) -> pd.DataFrame:
         """
         Indicateurs de la DERNIÈRE séance disponible, pour la prédiction live.
@@ -440,8 +525,9 @@ class FeatureEngineer:
 
         feat = self.compute_technical(df)
         feat = self.merge_macro(feat, macro, ticker=ticker)
+        feat = self.ajouter_relatives(feat, contexte)
 
-        cols = [c for c in self.FEATURE_COLS if c in feat.columns]
+        cols = [c for c in self._colonnes(contexte) if c in feat.columns]
         X = feat[cols]
         fill = fill_values if fill_values is not None else X.median(numeric_only=True)
         return X.iloc[[-1]].fillna(fill).fillna(0)

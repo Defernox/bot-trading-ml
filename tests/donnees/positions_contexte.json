@@ -1,0 +1,35 @@
+{
+  "_note": "Jeu FICTIF reproduisant les positions de la fiche du 06/11/2026 (ML : GLD 8, NVDA 14, GOOGL 10 ; DCA : SPY 450 $, QQQ 300 $, VT 250 $ ; IBKR vide). Cours du 06/11/2026. Usage : python -m ml.noyau --plan --positions tests/donnees/positions_contexte.json --date 2026-11-09",
+  "alpaca": {
+    "valeur_nette": 50000.0,
+    "cash": 40627.98,
+    "devise": "USD",
+    "fractionnaire": true,
+    "positions": {
+      "GLD":   {"qty": 8,       "prix": 375.49},
+      "NVDA":  {"qty": 14,      "prix": 181.60},
+      "GOOGL": {"qty": 10,      "prix": 282.57},
+      "SPY":   {"qty": 0.61392, "prix": 733.00},
+      "QQQ":   {"qty": 0.46364, "prix": 647.05},
+      "VT":    {"qty": 1.65147, "prix": 151.38}
+    },
+    "prix": {"IEF": 91.97, "DBC": 31.47, "SGOV": 100.45}
+  },
+  "ibkr": {
+    "valeur_nette": 50000.0,
+    "cash": 50000.0,
+    "devise": "EUR",
+    "fractionnaire": false,
+    "positions": {},
+    "prix": {"SXR8.DE": 719.88, "PANX.PA": 77.20, "BTMA.AS": 150.95, "4GLD.DE": 117.92,
+             "SXRS.DE": 9.00, "XEON.DE": 150.71, "IWDA.AS": 127.47}
+  },
+  "registre": {
+    "GLD":   {"ticker": "GLD",   "broker": "alpaca", "qty": 8.0,  "entry_price": 370.72,
+              "stop": 341.06, "take": 430.04, "entry_date": "2026-11-04", "source": "ml"},
+    "NVDA":  {"ticker": "NVDA",  "broker": "alpaca", "qty": 14.0, "entry_price": 206.31,
+              "stop": 189.81, "take": 247.57, "entry_date": "2026-11-04", "source": "ml"},
+    "GOOGL": {"ticker": "GOOGL", "broker": "alpaca", "qty": 10.0, "entry_price": 289.65,
+              "stop": 266.48, "take": 336.00, "entry_date": "2026-11-04", "source": "ml"}
+  }
+}

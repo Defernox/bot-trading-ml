@@ -66,6 +66,7 @@ FEATURES_VERSION = "pit1"     # pit1 = macro point-in-time (28/10/2026)
 from ml import strategy as strat  # noqa: E402
 
 PARAMS = strat.load_params()
+SIZING = strat.load_sizing()              # satellite ML : poches, Kelly réel (même source que le live)
 MAX_HOLD_DAYS = PARAMS.max_hold_days      # rétro-compat CLI
 
 
@@ -78,6 +79,7 @@ class _Trade:
     pnl:        float
     r_multiple: float
     reason:     str
+    modele:     str = "xgb"
 
 
 @dataclass
@@ -88,6 +90,7 @@ class _Position:
     shares:      int
     stop:        float
     take:        float
+    modele:      str = "xgb"
 
 
 def _regime(vix: float, params: "strat.StrategyParams | None" = None) -> tuple[bool, float, float]:
@@ -124,7 +127,7 @@ def _trend_regime_series(dp) -> "pd.Series | None":
 # ── Prédictions hors-échantillon (walk-forward) ───────────────────────────────
 
 def oos_probabilities(X: pd.DataFrame, y: pd.Series, *, folds: int = 60,
-                      train_window: int = 504) -> pd.Series:
+                      train_window: int = 504, model_type: str = "xgb") -> pd.Series:
     """Probas OOS pour chaque date via walk-forward (modèle ré-entraîné sur le
     passé seulement). Fenêtres de test contiguës (step = test_window)."""
     from ml.ml_model import MLModel, WalkForwardValidator
@@ -137,7 +140,7 @@ def oos_probabilities(X: pd.DataFrame, y: pd.Series, *, folds: int = 60,
         ytr = y.iloc[train_idx]
         if ytr.nunique() < 2:            # un seul label → modèle inutile
             continue
-        model = MLModel(model_type="xgb")
+        model = MLModel(model_type=model_type)
         model.train(X.iloc[train_idx], ytr)
         _, probas = model.predict(X.iloc[test_idx])
         proba.iloc[test_idx] = probas    # fenêtres contiguës → pas d'écrasement
@@ -148,17 +151,21 @@ _CACHE_DIR = Path(__file__).resolve().parent.parent / "data" / "ml_backtest_cach
 
 
 def _cached_oos(ticker: str, X: pd.DataFrame, y: pd.Series, folds: int,
-                history_start: str, refresh: bool) -> pd.Series:
-    """Probas OOS mises en cache (parquet) — clé = ticker + historique + folds.
-    Évite de ré-entraîner des centaines de modèles à chaque itération de la
-    simulation (kill-switch, coûts…). `refresh=True` force le recalcul."""
-    key = f"oos_{ticker}_{history_start}_{folds}_{FEATURES_VERSION}".replace("^", "").replace("=", "")
+                history_start: str, refresh: bool, model_type: str = "xgb",
+                version: str = FEATURES_VERSION) -> pd.Series:
+    """Probas OOS mises en cache (parquet) — clé = ticker + historique + folds
+    (+ modèle s'il n'est pas XGBoost, + version des features). Évite de
+    ré-entraîner des centaines de modèles à chaque itération de la simulation
+    (kill-switch, coûts…). `refresh=True` force le recalcul."""
+    suffixe = "" if model_type == "xgb" else f"_{model_type}"
+    key = (f"oos_{ticker}_{history_start}_{folds}_{version}{suffixe}"
+           .replace("^", "").replace("=", ""))
     path = _CACHE_DIR / f"{key}.parquet"
     if not refresh and path.exists():
-        log.info(f"  cache OOS {ticker}")
+        log.info(f"  cache OOS {ticker} ({model_type})")
         return pd.read_parquet(path)["proba"]
-    log.info(f"  walk-forward {ticker} ({len(X)} échantillons)…")
-    s = oos_probabilities(X, y, folds=folds)
+    log.info(f"  walk-forward {ticker} {model_type} ({len(X)} échantillons)…")
+    s = oos_probabilities(X, y, folds=folds, model_type=model_type)
     _CACHE_DIR.mkdir(parents=True, exist_ok=True)
     s.to_frame("proba").to_parquet(path)
     return s
@@ -172,19 +179,26 @@ def run_backtest(tickers: list[str], *, start: str | None = None,
                  history_start: str = "2010-01-01",
                  dd_kill: float | None = None, cost_mult: float = 1.0,
                  refresh: bool = False,
-                 params: "strat.StrategyParams | None" = None):
-    """Backtest complet de la stratégie ML. Retourne un momentum BacktestResult.
+                 params: "strat.StrategyParams | None" = None,
+                 sizing: "strat.SizingParams | None" = None,
+                 relatives: bool | None = None):
+    """Backtest complet de la stratégie ML. Retourne un momentum BacktestResult
+    (+ attribut `qualite_signaux` : AUC et excès à 5 jours des signaux OOS).
 
-    Les règles viennent de `params` (défaut : config.yaml, section strategy) ;
-    max_hold / dd_kill, s'ils sont fournis, surchargent les paramètres (CLI)."""
+    Les règles viennent de `params` / `sizing` (défaut : config.yaml, section
+    strategy, mêmes fonctions que le live : poches par modèle, Kelly réel,
+    arbitrage d'un titre signalé par deux modèles) ; max_hold / dd_kill, s'ils
+    sont fournis, surchargent les paramètres (CLI). `relatives` force l'option
+    strategy.features.relatives (comparaison avec / sans)."""
     import dataclasses
 
     from ml.data_pipeline import DataPipeline
-    from ml.feature_engineering import FeatureEngineer
+    from ml.feature_engineering import FeatureEngineer, contexte_relatif, indice_de_reference
     from ml.risk_manager import RiskManager, RiskState
     from momentum.backtester import BacktestResult
 
     p = params or PARAMS
+    sz = sizing or SIZING
     overrides = {}
     if max_hold is not None:
         overrides["max_hold_days"] = int(max_hold)
@@ -195,6 +209,10 @@ def run_backtest(tickers: list[str], *, start: str | None = None,
 
     dp = DataPipeline()
     fe = FeatureEngineer()
+    if relatives is not None:
+        fe.relatives = bool(relatives)
+    version = FEATURES_VERSION + ("_rel" if fe.relatives else "")
+    modeles = sz.modeles
     rm = RiskManager()
 
     log.info(f"Chargement OHLCV ({len(tickers)} tickers) + macro + VIX…")
@@ -230,18 +248,40 @@ def run_backtest(tickers: list[str], *, start: str | None = None,
 
     fee, slip = FEE_PCT * cost_mult, SLIP_PCT * cost_mult
 
-    # 1. Probas OOS par ticker (le gros du calcul : 1 walk-forward par ticker,
-    #    mis en cache parquet → itérations rapides sur la simulation).
-    signals: dict[str, pd.Series] = {}
+    # Features relatives : indice de référence et univers (US / CAC) de chaque titre
+    contextes: dict = {}
+    if fe.relatives:
+        groupes: dict[str, list[str]] = {}
+        for t in prices:
+            groupes.setdefault(indice_de_reference(t), []).append(t)
+        for ind_sym, membres in groupes.items():
+            try:
+                ind = spy["close"] if (ind_sym == "SPY" and not spy.empty) \
+                    else dp.fetch_ohlcv(ind_sym, period="max")["close"]
+            except Exception:
+                ind = None
+            closes_g = {t: prices[t]["close"] for t in membres}
+            for t in membres:
+                contextes[t] = contexte_relatif(t, ind, closes_g, fe.rang_horizon)
+
+    # 1. Probas OOS par ticker et par modèle (le gros du calcul : 1 walk-forward
+    #    par ticker et par modèle, mis en cache parquet → itérations rapides).
+    signals_m: dict[str, dict[str, pd.Series]] = {m: {} for m in modeles}
+    cibles_y: dict[str, pd.Series] = {}
     for t, df in prices.items():
         try:
             X, y = fe.build_feature_matrix(df, macro, forward_days=p.forward_days,
-                                           threshold=p.target_threshold, ticker=t)
+                                           threshold=p.target_threshold, ticker=t,
+                                           contexte=contextes.get(t))
             if len(X) < 600:
                 continue
-            signals[t] = _cached_oos(t, X, y, folds, history_start, refresh)
+            cibles_y[t] = y
+            for m in modeles:
+                signals_m[m][t] = _cached_oos(t, X, y, folds, history_start, refresh,
+                                              model_type=m, version=version)
         except Exception as e:
             log.warning(f"  {t} ignoré : {e}")
+    signals = signals_m[modeles[0]]
     if not signals:
         raise RuntimeError("Aucun signal généré (données insuffisantes ?)")
 
@@ -295,7 +335,7 @@ def run_backtest(tickers: list[str], *, start: str | None = None,
             rmult = ((exit_px - pos.entry_price) / (pos.entry_price - pos.stop)
                      if pos.entry_price > pos.stop else 0.0)
             trades.append(_Trade(t, str(pos.entry_date.date()), str(date.date()),
-                                 round(pnl, 2), round(rmult, 3), reason))
+                                 round(pnl, 2), round(rmult, 3), reason, pos.modele))
             del positions[t]
 
         # --- Coupe-circuit de drawdown (strat.kill_switch, comme le live) ---
@@ -306,9 +346,11 @@ def run_backtest(tickers: list[str], *, start: str | None = None,
         trading_open = not strat.kill_switch(drawdown, p)
 
         # --- B. Entrées en attente, exécutées à l'OUVERTURE du jour ---
+        #     un titre signalé par deux modèles → une seule position (strat.arbitrer_signaux)
         orders = 0
         if trading_open:
-            for t, sig_prob, rules in pending:
+            for groupe in strat.arbitrer_signaux(pending):
+                t = groupe["ticker"]
                 if t in positions or t not in prices or date not in prices[t].index:
                     continue
                 if orders >= p.max_orders_per_cycle or len(positions) >= p.max_positions:
@@ -316,10 +358,28 @@ def run_backtest(tickers: list[str], *, start: str | None = None,
                 open_ = float(prices[t].loc[date]["open"])
                 entry = open_ * (1 + slip)
                 budget = strat.entry_budget(cash, equity_est, p)
-                order = rm.size_position(t, "buy", entry,
-                                         strat.position_capital(equity_est, rules),
-                                         win_prob=sig_prob)
-                if order.qty < 1:
+                order, modele = None, None
+                for c in groupe["candidats"]:
+                    rules = c["rules"]
+                    if not sz.kelly_reel:
+                        order = rm.size_position(t, "buy", entry,
+                                                 strat.position_capital(equity_est, rules),
+                                                 win_prob=c["prob"])
+                        modele = c["modele"]
+                        break
+                    miennes = [q for q in positions.values() if q.modele == c["modele"]]
+                    investi = sum(q.shares * float(prices[q.ticker].loc[date]["open"])
+                                  if date in prices[q.ticker].index else q.shares * q.entry_price
+                                  for q in miennes)
+                    montant, _ = strat.montant_entree_ml(
+                        capital=equity_est, prob=c["prob"], modele=c["modele"], sz=sz,
+                        rules=rules, investi_modele=investi, positions_modele=len(miennes))
+                    if montant > 0:
+                        order = rm.size_position(t, "buy", entry, equity_est, win_prob=c["prob"],
+                                                 target_notional=montant)
+                        modele = c["modele"]
+                        break
+                if order is None or order.qty < 1:
                     continue
                 state = RiskState(capital_total=equity_est, cash_available=max(budget, 0.0),
                                   deployed=equity_est - cash, exposure_pct=0.0,
@@ -336,7 +396,7 @@ def run_backtest(tickers: list[str], *, start: str | None = None,
                     continue
                 cash -= cost
                 positions[t] = _Position(t, date, entry, order.qty, order.stop_loss,
-                                         order.take_profit)
+                                         order.take_profit, modele or "xgb")
                 orders += 1
         pending = []
 
@@ -348,10 +408,12 @@ def run_backtest(tickers: list[str], *, start: str | None = None,
             else:
                 allowed, bonus, mult = _regime(_vix_on(date), p)
                 rules = {"allow_new": allowed, "prob_bonus": bonus, "size_mult": mult}
-            for t, s in signals.items():
-                prob = s.get(date)
-                if t not in positions and strat.wants_entry(prob, p, rules):
-                    pending.append((t, float(prob), rules))
+            for m, sig in signals_m.items():
+                for t, s in sig.items():
+                    prob = s.get(date)
+                    if t not in positions and strat.wants_entry(prob, p, rules):
+                        pending.append({"ticker": t, "modele": m, "prob": float(prob),
+                                        "rules": rules})
 
         # --- D. Equity de fin de journée + mise à jour du pic ---
         mv = sum(q.shares * float(prices[q.ticker].loc[date]["close"])
@@ -371,8 +433,58 @@ def run_backtest(tickers: list[str], *, start: str | None = None,
         bc = spy["close"].reindex(equity.index).ffill()
         if bc.notna().any():
             bench = bc / bc.dropna().iloc[0] * equity.iloc[0]
-    return BacktestResult(equity=equity, exposure=pd.Series(expo_curve).sort_index(),
-                          regimes=pd.DataFrame(), trades=trades, benchmark=bench)
+    result = BacktestResult(equity=equity, exposure=pd.Series(expo_curve).sort_index(),
+                            regimes=pd.DataFrame(), trades=trades, benchmark=bench)
+    try:
+        result.qualite_signaux = qualite_signaux(signals_m, cibles_y, prices, p,
+                                                 debut=cal[0], fin=cal[-1])
+    except Exception as e:
+        log.warning(f"Qualité des signaux non calculée : {e}")
+        result.qualite_signaux = {}
+    return result
+
+
+def qualite_signaux(signals_m: dict, cibles_y: dict, prices: dict, p,
+                    debut=None, fin=None) -> dict:
+    """Mesure des signaux OOS sur la fenêtre simulée, par modèle : AUC des probas
+    contre la cible (rendement 5 j > seuil) et excès moyen à 5 jours (vs la
+    moyenne de l'univers le même jour) des signaux au-dessus du seuil, avec IC
+    95 % bootstrap — mêmes fonctions que le journal des signaux du live."""
+    from ml.feature_engineering import indice_de_reference
+    from ml.journal_signaux import auc, exces_moyen_ic, rendements_futurs
+
+    fut = rendements_futurs({t: df["close"] for t, df in prices.items()}, p.forward_days)
+    groupes: dict[str, list[str]] = {}
+    for t in fut.columns:
+        groupes.setdefault(indice_de_reference(t), []).append(t)
+    moy = {g: fut[m].mean(axis=1) for g, m in groupes.items()}
+    def _jours(index) -> pd.DatetimeIndex:
+        idx = pd.DatetimeIndex(index)
+        if idx.tz is not None:
+            idx = idx.tz_convert("UTC").tz_localize(None)
+        return idx.normalize()
+
+    d0 = _jours([debut])[0] if debut is not None else None
+    d1 = _jours([fin])[0] if fin is not None else None
+    out = {}
+    for modele, sig in signals_m.items():
+        probas, ys, exces = [], [], []
+        for t, s in sig.items():
+            s = pd.Series(s.to_numpy(dtype=float), index=_jours(s.index))
+            y = pd.Series(cibles_y[t].to_numpy(dtype=float), index=_jours(cibles_y[t].index))
+            if d0 is not None:
+                s = s[(s.index >= d0) & (s.index <= d1)]
+            probas += s.tolist()
+            ys += y.reindex(s.index).tolist()
+            if t in fut.columns:
+                g = indice_de_reference(t)
+                r = fut[t].reindex(s.index)
+                e = (r - moy[g].reindex(s.index))[s >= p.min_probability]
+                exces += e.dropna().tolist()
+        m, b, h = exces_moyen_ic(exces)
+        out[modele] = {"previsions": len(probas), "auc": auc(probas, ys),
+                       "signaux": len(exces), "exces_moyen": m, "ic_bas": b, "ic_haut": h}
+    return out
 
 
 # ── Verdict d'acceptation (préfigure la Phase C) ──────────────────────────────
@@ -419,16 +531,21 @@ def main() -> int:
     ap.add_argument("--refresh", action="store_true",
                     help="ignorer le cache des probas OOS (recalcul complet)")
     ap.add_argument("--tearsheet", action="store_true")
+    ap.add_argument("--relatives", choices=["oui", "non"], default=None,
+                    help="force strategy.features.relatives (comparaison avec / sans)")
     args = ap.parse_args()
 
     tickers = args.tickers.split(",") if args.tickers else us_default
-    log.info(f"Univers : {len(tickers)} tickers")
+    log.info(f"Univers : {len(tickers)} tickers | modèles {', '.join(SIZING.modeles)} | "
+             f"sizing {SIZING.mode}")
 
     from momentum.report import compute_metrics
+    relatives = None if args.relatives is None else args.relatives == "oui"
     result = run_backtest(tickers, start=args.start, end=args.end,
                           folds=args.folds, max_hold=args.max_hold,
                           history_start=args.history_start, dd_kill=args.dd_kill,
-                          cost_mult=args.cost_mult, refresh=args.refresh)
+                          cost_mult=args.cost_mult, refresh=args.refresh,
+                          relatives=relatives)
     m = compute_metrics(result, {})
     checks = acceptance(m)
 
@@ -448,6 +565,13 @@ def main() -> int:
     mh = args.max_hold if args.max_hold is not None else PARAMS.max_hold_days
     print(f"  Réglages        : DD-kill {dd:.0%} · coûts ×{args.cost_mult:g}"
           f" · max_hold {mh}j · seuil {PARAMS.min_probability:.0%}")
+    for mod, q in (getattr(result, "qualite_signaux", None) or {}).items():
+        ic = ("" if q["ic_bas"] is None
+              else f" [IC 95 % {q['ic_bas'] * 100:+.2f} ; {q['ic_haut'] * 100:+.2f}]")
+        exc = "—" if q["exces_moyen"] is None else f"{q['exces_moyen'] * 100:+.2f} pt{ic}"
+        auc_txt = "—" if q["auc"] is None else f"{q['auc']:.3f}"
+        print(f"  Signaux {mod:5}   : AUC {auc_txt} ({q['previsions']} prévisions) · "
+              f"excès 5 j {exc} ({q['signaux']} signaux)")
     print("=" * 58)
     print("  Acceptation :",
           " · ".join(f"{k}={'✅' if v else '❌'}" for k, v in checks.items()))

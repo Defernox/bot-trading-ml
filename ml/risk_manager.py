@@ -176,9 +176,16 @@ class RiskManager:
         win_prob:    float = 0.65,
         asset_type:  str   = "stock",
         atr:         Optional[float] = None,
+        target_notional: Optional[float] = None,
+        kelly_f:     Optional[float] = None,
     ) -> PositionOrder:
         """
         Calcule la taille de position complète (Kelly + stops).
+
+        target_notional : montant déjà décidé par la stratégie (ml.strategy,
+            mode kelly_reel : quart de Kelly réel plafonné, borné par la poche).
+            Absent (défaut) → taille d'origine : Kelly 6 %/4 %, plancher
+            max_risk_per_trade×0,5, plafond ×3 (rejeu du mémoire inchangé).
 
         Args:
             ticker      : symbole
@@ -193,7 +200,7 @@ class RiskManager:
             PositionOrder avec notional, qty, stop, take-profit.
         """
         # 1. Kelly → fraction du capital
-        k_f = self.kelly_f(win_prob)
+        k_f = self.kelly_f(win_prob) if kelly_f is None else float(kelly_f)
         # Capital nul ou négatif (cash à découvert, compte illisible) : AUCUN
         # ordre. Avant, le sizing produisait des notionnels négatifs (« Cash
         # insuffisant : $-2 300 > $-4 100 » ×54 dans les logs).
@@ -238,8 +245,11 @@ class RiskManager:
             risk_amount = risk_per_unit * units
         else:
             # ── Actions / ETF : notional = fraction Kelly du capital ──
-            target   = capital * max(k_f, self.max_risk_per_trade * 0.5)
-            target   = min(target, capital * self.max_risk_per_trade * 3)   # plafond dur
+            if target_notional is not None:
+                target = max(0.0, float(target_notional))
+            else:
+                target   = capital * max(k_f, self.max_risk_per_trade * 0.5)
+                target   = min(target, capital * self.max_risk_per_trade * 3)   # plafond dur
             # Quantité entière SANS plancher à 1 : un budget trop petit donne qty=0
             # (l'ordre est alors écarté) au lieu d'acheter 1 titre hors budget.
             qty      = int(target / entry_price)

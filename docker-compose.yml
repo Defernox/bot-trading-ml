@@ -67,6 +67,7 @@ services:
       IB_HOST: ib-gateway                  # nom du service sur le réseau privé
       IB_PORT: "4004"                      # API paper relayée par la passerelle
       IB_CLIENT_ID: "1"
+      IB_CLIENT_ID_PLAN: "97"              # python -m ml.noyau --plan (lecture seule, à côté du bot)
       ALPACA_API_KEY: ${ALPACA_API_KEY:?ALPACA_API_KEY manquant dans .env}
       ALPACA_SECRET_KEY: ${ALPACA_SECRET_KEY:?ALPACA_SECRET_KEY manquant dans .env}
       FRED_API_KEY: ${FRED_API_KEY:-}
@@ -78,6 +79,7 @@ services:
       RAPPEL_DIMANCHE_HEURE: ${RAPPEL_DIMANCHE_HEURE:-19:00}
       ENTRAINEMENT_HEURE: ${ENTRAINEMENT_HEURE:-06:00}
       LIMITE_POSITION_PCT: ${LIMITE_POSITION_PCT:-10}
+      LIMITE_POSITION_NOYAU_PCT: ${LIMITE_POSITION_NOYAU_PCT:-26}
       LIMITE_EXPOSITION_PCT: ${LIMITE_EXPOSITION_PCT:-95}
       LIMITE_ORDRES_JOUR: ${LIMITE_ORDRES_JOUR:-15}
       PERTE_MAX_JOUR_PCT: ${PERTE_MAX_JOUR_PCT:-3}

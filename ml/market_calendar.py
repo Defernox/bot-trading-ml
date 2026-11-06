@@ -45,6 +45,8 @@ VENUES: dict[str, Venue] = {
     "XNYS":   Venue("XNYS",   "America/New_York", time(9, 30),  time(16, 0),  "nyse"),
     "XPAR":   Venue("XPAR",   "Europe/Paris",     time(9, 0),   time(17, 35), "euronext"),
     "XAMS":   Venue("XAMS",   "Europe/Amsterdam", time(9, 0),   time(17, 35), "euronext"),
+    # Xetra : mêmes heures et quasi mêmes jours fériés qu'Euronext (lignes du noyau IBKR)
+    "XETR":   Venue("XETR",   "Europe/Berlin",    time(9, 0),   time(17, 30), "euronext"),
     # Barre quotidienne Yahoo du forex = journée de Londres (minuit → minuit).
     "FX":     Venue("FX",     "Europe/London",    time(0, 0),   time(23, 59), "none"),
     "IDX_US": Venue("IDX_US", "America/New_York", time(9, 30),  time(16, 15), "nyse"),
@@ -61,6 +63,10 @@ def venue_for(ticker: str) -> Venue:
         return VENUES["XPAR"]
     if t.endswith(".AS"):
         return VENUES["XAMS"]
+    if t.endswith(".DE"):
+        return VENUES["XETR"]
+    if t == "^FCHI":                     # CAC 40 : clôture de Paris, pas de New York
+        return VENUES["XPAR"]
     if t.endswith(".NYB"):
         return VENUES["ICE_US"]
     if t.startswith("^"):

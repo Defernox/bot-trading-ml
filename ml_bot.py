@@ -54,14 +54,18 @@ from exploitation import (                             # noqa: E402
 )
 from exploitation.limites import GardeFous, Limites     # noqa: E402
 from exploitation.telegram import EcouteCommandes, Telegram  # noqa: E402
+from ml import noyau as noy                            # noqa: E402
+from ml import regime_macro                            # noqa: E402
 from ml import strategy as strat                       # noqa: E402
 from ml.alert_system       import MLAlertSystem        # noqa: E402
 from ml.data_pipeline      import DataPipeline, data_health  # noqa: E402
 from ml.execution_engine   import ExecutionEngine, IBKRBroker  # noqa: E402
-from ml.feature_engineering import FeatureEngineer     # noqa: E402
+from ml.feature_engineering import FeatureEngineer, contexte_relatif, indice_de_reference  # noqa: E402
+from ml.journal_signaux    import JournalSignaux       # noqa: E402
 from ml.ml_model           import MODELS_DIR, MLModel  # noqa: E402
 from ml.portfolio_tracker  import PortfolioTracker     # noqa: E402
 from ml.positions_book     import PositionsBook        # noqa: E402
+from ml.rapport_mensuel    import SuiviPoches, mois_ecoule, texte_rapport  # noqa: E402
 from ml.risk_manager       import RiskManager, RiskState  # noqa: E402
 
 # Statuts retournés par execution_engine considérés comme un succès
@@ -164,6 +168,18 @@ class MLBot:
     _heure_resume = planning.heure_entrainement("22:30")   # RESUME_HEURE (Paris)
     _heure_rappel = planning.heure_entrainement("19:00")   # RAPPEL_DIMANCHE_HEURE (Paris)
 
+    # Noyau d'allocation + satellite ML à deux modèles (revue de novembre 2026).
+    # Défauts de classe = noyau inactif, mode « historique » (tests sans __init__).
+    noyau_params: noy.ParamsNoyau = noy.ParamsNoyau()
+    sizing: strat.SizingParams = strat.SizingParams()
+    etat_noyau: Optional[noy.EtatNoyau] = None
+    journal: Optional[JournalSignaux] = None
+    suivi: Optional[SuiviPoches] = None
+    _regime_noyau: str = "base"
+    _noyau_ibkr: Optional[dict] = None       # {"ok", "exclues", "raison"} : contrôle IBKR fait
+    _contextes: Optional[dict] = None        # ticker → ContexteRelatif (features relatives)
+    _dernier_regime_macro: Optional[dict] = None
+
     TRADE_IBKR:           bool  = True  # ✅ exécution IBKR (actions EU) validée en live
                                          # (tick Euronext arrondi + routage SMART → ordres remplis).
     TRADE_FOREX:          bool  = False # ⚠️ forex : IBKR rejette (err 201 — synchro permission
@@ -223,6 +239,14 @@ class MLBot:
         self._heure_rappel = _heure_reglee("RAPPEL_DIMANCHE_HEURE", "19:00")
         self._reconcilies: set[str] = set()     # courtiers réconciliés depuis le (re)démarrage
 
+        # Noyau d'allocation, satellite ML (poches, Kelly réel), journal, rapport
+        self.noyau_params = noy.ParamsNoyau.from_config(self.cfg)
+        self.sizing = strat.SizingParams.from_config(self.cfg)
+        self.etat_noyau = noy.EtatNoyau() if self.noyau_params.actif else None
+        self._regime_noyau = self.etat_noyau.regime if self.etat_noyau else "base"
+        self.journal = JournalSignaux()
+        self.suivi = SuiviPoches()
+
     # ── Démarrage ─────────────────────────────────────────────────────────
 
     def start(self) -> None:
@@ -235,6 +259,16 @@ class MLBot:
         log.info(f"Stratégie : proba ≥ {p.min_probability:.0%} (+{p.stress_prob_bonus:.0%} en stress) "
                  f"| sortie {p.max_hold_days} j | ≤ {p.max_positions} positions "
                  f"| coupe-circuit DD {p.max_drawdown_stop:.0%}")
+        sz = self.sizing
+        if sz.kelly_reel:
+            log.info("Satellite ML : " + " · ".join(
+                f"{q.modele} {q.part:.0%} ({q.max_positions} pos., gain {q.avg_win:.1%} / perte "
+                f"{q.avg_loss:.1%})" for q in sz.poches)
+                + f" | quart de Kelly plafonné à {sz.plafond_position:.0%} par position")
+        if self.noyau_params.actif:
+            log.info(f"Noyau d'allocation : régime {self._regime_noyau} | cibles "
+                     + ", ".join(f"{k} {v:.0%}" for k, v in noy.cibles(self.noyau_params, "base").items())
+                     + f" | tranches {', '.join(d.strftime('%d/%m') for d in self.noyau_params.tranches)}")
         self._log_empreinte_modeles()
 
         e = empreinte.empreinte_modeles(MODELS_DIR)
@@ -243,6 +277,12 @@ class MLBot:
             "Décisions": f"toutes les {self.SCAN_INTERVAL_SEC // 60} min et à l'ouverture des marchés",
             "Seuil d'entrée": f"probabilité ≥ {p.min_probability:.0%}",
             "Limites": self.garde_fous.limites.resume() if self.garde_fous else "—",
+            "Noyau": (f"régime {self._regime_noyau}, tranches "
+                      + ", ".join(d.strftime("%d/%m") for d in self.noyau_params.tranches)
+                      if self.noyau_params.actif else "inactif"),
+            "Satellite ML": (", ".join(f"{q.modele} {q.part:.0%}" for q in self.sizing.poches)
+                             + f", plafond {self.sizing.plafond_position:.0%} par position"
+                             if self.sizing.kelly_reel else "XGBoost seul (historique)"),
             "Version": _version(),
             "Modèles": (f"{e['n']} (empreinte {e['empreinte']})" if e["n"]
                         else "aucun — entraînement au premier cycle"),
@@ -446,6 +486,8 @@ class MLBot:
         positions = sorted(self.book.tickers())
         lignes.append(f"Positions du bot : {len(positions)}"
                       + (f" — {', '.join(positions)}" if positions else ""))
+        if self.noyau_params.actif:
+            lignes.append(f"Noyau : régime macro {self._regime_noyau}")
         if self.TRADE_IBKR:
             ib = getattr(self.engine, "_ibkr", None)
             if ib is not None and ib.is_connected():
@@ -529,10 +571,11 @@ class MLBot:
         self._ecoute = EcouteCommandes(tg, {
             "/etat": lambda: "📋 État du bot\n" + self._texte_etat(),
             "/stop": self._commande_stop,
+            "/rapport": self._commande_rapport,
             "/aide": self._commande_aide,
         })
         self._ecoute.demarrer()
-        log.info("Telegram : commandes /etat, /stop et /aide actives")
+        log.info("Telegram : commandes /etat, /stop, /rapport et /aide actives")
 
     def _commande_stop(self) -> str:
         interrupteur.activer("commande Telegram /stop")
@@ -543,6 +586,7 @@ class MLBot:
     @staticmethod
     def _commande_aide() -> str:
         return ("/etat — état du bot (P&L du jour, positions, IBKR)\n"
+                "/rapport — rapport par poche (noyau, xgb, logit) du mois en cours\n"
                 "/stop — plus aucune nouvelle entrée (les positions restent protégées)\n"
                 "La reprise se fait sur le serveur, volontairement : un téléphone perdu ne "
                 "peut pas relancer les achats.")
@@ -578,17 +622,21 @@ class MLBot:
                 return
             current_prices = {pp["symbol"]: float(pp.get("current_price", 0))
                               for pp in positions if pp.get("current_price")}
+            self._prix_courants = current_prices
 
             # 2. Registre ML ↔ brokers (positions fermées chez le broker par stop/objectif)
             self._sync_book(positions, current_prices)
 
-            # 2 bis. Réconciliation (démarrage / retour d'IBKR) : chaque position du
+            # 2 bis. Migration unique (GLD, PANX.PA → noyau ; modèle des positions ML)
+            self._migrer(positions)
+
+            # 2 ter. Réconciliation (démarrage / retour d'IBKR) : chaque position du
             # bot a son stop chez le courtier ; les inconnues sont signalées
             self._reconcilier(positions)
 
             # 3. Suivi du portefeuille + drawdown (coupe-circuit)
             snapshot = self.tracker.update(account, positions, current_prices)
-            if self._once("drift", now):
+            if not self.noyau_params.actif and self._once("drift", now):
                 drift_alerts = self.tracker.check_allocation_drift()
                 if drift_alerts:
                     self.alerts.allocation_drift(drift_alerts)
@@ -616,11 +664,18 @@ class MLBot:
                                        f"{franchie}. Plus aucune entrée jusqu'à demain ; "
                                        f"positions et stops toujours gérés.")
 
-            # 4. Sorties des positions ML + protections chez le broker
+            # 4. Sorties des positions ML + protections chez le broker (+ réduction
+            #    au plafond des positions trop grosses)
             self._manage_exits(current_prices, now)
 
+            # 4 a. Macro à la bonne date → régime macro du noyau (message à chaque
+            #      changement, même interrupteur actif) ; suivi des poches, journal
+            macro = self._fetch_macro_safe(now)
+            self._regime_macro(macro, now, positions)
+            self._suivi_poches(positions, now)
+
             # 4 bis. Interrupteur d'arrêt : sorties et protections ont tourné
-            # ci-dessus ; aucune entrée (signaux ML, DCA) tant qu'il est actif
+            # ci-dessus ; aucune entrée (noyau, signaux ML) tant qu'il est actif
             if self._surveiller_interrupteur():
                 log.info("  Interrupteur d'arrêt actif — aucune entrée ce cycle")
                 return
@@ -630,6 +685,10 @@ class MLBot:
             if blocage:
                 log.warning(f"  Garde-fou : {blocage} — aucune entrée ce cycle")
                 return
+
+            # 4 quater. Noyau d'allocation (tranches, rééquilibrage) : son propre
+            # régime macro, indépendant du coupe-circuit et du filtre VIX du ML
+            self._cycle_noyau(now, positions)
 
             # 5. Coupe-circuit de drawdown (même règle que le backtest)
             if strat.kill_switch(risk_state.drawdown_current, p):
@@ -663,8 +722,14 @@ class MLBot:
                             f"aucune nouvelle entrée, gestion des sorties uniquement")
                 return
 
-            # 7. Macro à la bonne date (+ contrôle de fraîcheur)
-            macro = self._fetch_macro_safe(now)
+            # 7. Régime macro en escalade : aucune nouvelle entrée ML (les positions
+            #    ouvertes gardent leurs stops)
+            if self.noyau_params.actif and self._regime_noyau == "escalade":
+                log.warning("  Régime macro ESCALADE — aucune nouvelle entrée ML")
+                return
+
+            # 7 bis. Features relatives (si activées) : indices + univers du cycle
+            self._preparer_contextes(universes)
 
             # 8. Budgets du cycle PAR BROKER : cash − réserve (fraction du capital)
             self._cycle_budget = {
@@ -689,7 +754,8 @@ class MLBot:
                 log.info("  Aucune entrée cette itération")
             self._report_stale_data(now)
 
-            # 10. DCA poche passive (rééquilibrage automatique vers la cible 50%)
+            # 10. DCA poche passive — remplacé par le noyau (dca.enabled: false,
+            #     code conservé : sans effet tant que la config ne le réactive pas)
             self._maybe_dca(snapshot)
 
             # 11. Rapport quotidien (si 23h UTC)
@@ -719,6 +785,8 @@ class MLBot:
             kind = "take_profit" if (e.get("take") and last >= 0.99 * float(e["take"])) else "stop_loss"
             pnl = (last - entry) / entry if entry > 0 else 0.0
             log.info(f"  Position ML {t} fermée chez le broker ({kind}, ~{pnl:+.1%})")
+            self._flux(PositionsBook.modele_de(e), e.get("broker", "alpaca"), t,
+                       -float(e.get("qty") or 0) * float(last))
             try:
                 self.alerts.stop_hit(ticker=t, stop_type=kind, entry=entry,
                                      exit_price=last, pnl_pct=pnl)
@@ -736,6 +804,7 @@ class MLBot:
         if not a_faire:
             return
         dca = set(_dca_etf_weights(self.cfg.get("dca") or {}))
+        dca |= noy.univers_global(self.noyau_params)        # lignes du noyau : sans stop
         livre = dict(self.book.items())
         inconnues = [f"{pp.get('symbol')} ×{float(pp.get('qty') or 0):g} ({pp.get('broker')})"
                      for pp in positions
@@ -794,10 +863,15 @@ class MLBot:
                 continue
             if (res or {}).get("status", "submitted") in _OK_STATUSES or "id" in (res or {}):
                 if not self.dry_run:
-                    self.book.remove(ticker)
+                    e = self.book.remove(ticker) or book.get(ticker) or {}
+                    self._flux(PositionsBook.modele_de(e), e.get("broker", "alpaca"), ticker,
+                               -float(e.get("qty") or 0) * float(hit["current_price"]))
                 self.alerts.stop_hit(ticker=ticker, stop_type=hit["type"],
                                      entry=hit.get("entry_price", 0),
                                      exit_price=hit["current_price"], pnl_pct=hit["pnl_pct"])
+
+        # Positions plus grosses que 1,25 × le plafond → ramenées au plafond
+        self._reduire_au_plafond(prices)
 
         # Protection chez le broker (au plus toutes les 30 min par position)
         mono = time.monotonic()
@@ -848,7 +922,10 @@ class MLBot:
         risk_state: RiskState,
         positions:  list[dict],
     ) -> list[dict]:
-        """Scanne tous les tickers d'une poche et retourne les ordres passés."""
+        """Scanne une poche en deux temps : (1) proba de chaque modèle pour chaque
+        titre (journal des prévisions) ; (2) signaux classés par proba
+        décroissante → poche du modèle, taille, risque, exécution : les
+        meilleures probas prennent les places des poches en premier."""
         signals = []
         if not tickers:
             return signals
@@ -860,18 +937,31 @@ class MLBot:
         existing |= getattr(self, "_open_order_tickers", set())
         existing |= self.book.tickers()
 
+        candidats: list[dict] = []
         for ticker in tickers:
             battement.battre(f"cycle {self.iteration} {ticker}")
             try:
-                signal = self._process_ticker(ticker, pocket, macro, risk_state, existing)
-                if signal:
-                    signals.append(signal)
-                    existing.add(ticker)
+                candidats.extend(self._evaluer_ticker(ticker, macro, existing))
             except Exception as e:
                 log.warning(f"    [{ticker}] Erreur : {e}")
                 continue
 
+        for groupe in strat.arbitrer_signaux(candidats):
+            if groupe["ticker"] in existing:
+                continue
+            try:
+                signal = self._executer_groupe(groupe, risk_state)
+            except Exception as e:
+                log.warning(f"    [{groupe['ticker']}] Erreur : {e}")
+                continue
+            if signal:
+                signals.append(signal)
+                existing.add(groupe["ticker"])
         return signals
+
+    def _modeles(self) -> list[str]:
+        """Modèles du satellite (xgb seul en mode historique)."""
+        return self.sizing.modeles
 
     def _process_ticker(
         self,
@@ -881,68 +971,135 @@ class MLBot:
         risk_state: RiskState,
         existing:   set[str],
     ) -> Optional[dict]:
-        """
-        Traite un ticker : données → features → prédiction → règles de stratégie
-        → taille → risque → exécution.
-        """
+        """Un titre de bout en bout : évaluation par chaque modèle puis exécution."""
+        for groupe in strat.arbitrer_signaux(self._evaluer_ticker(ticker, macro, existing)):
+            return self._executer_groupe(groupe, risk_state)
+        return None
+
+    def _evaluer_ticker(self, ticker: str, macro: object, existing: set[str]) -> list[dict]:
+        """Données → features → proba de chaque modèle. Toutes les probas vont au
+        journal des prévisions ; renvoie les candidats au-dessus du seuil."""
         p = self.params
         if ticker in existing:
             log.debug(f"    [{ticker}] Position déjà ouverte — skip")
-            return None
+            return []
 
         # Données : barres terminées + contrôle de fraîcheur
         df = self.pipeline.fetch_ohlcv(ticker, period=p.history_period)
         health = data_health(ticker, df)
         if not health["ok"]:
             self._stale_this_cycle.append(health)
-            return None
+            return []
         if len(df) < 200:
             log.debug(f"    [{ticker}] Données insuffisantes ({len(df)} barres)")
-            return None
+            return []
 
-        # Features + modèle
+        # Features (+ relatives si l'option est active : contexte du cycle)
+        ctx = (self._contextes or {}).get(ticker)
         X, y = self.fe.build_feature_matrix(df, macro, forward_days=p.forward_days,
-                                            threshold=p.target_threshold, ticker=ticker)
+                                            threshold=p.target_threshold, ticker=ticker,
+                                            contexte=ctx)
         if X.empty:
-            return None
-        model = self._get_or_train_model(ticker, X, y)
-        if model is None:
-            return None
+            return []
 
         # Indicateurs de la DERNIÈRE séance terminée (pas X.iloc[-1] : X s'arrête
         # forward_days séances plus tôt — bug corrigé le 28/10/2026)
         X_live = self.fe.latest_features(df, macro, fill_values=X.median(numeric_only=True),
-                                         ticker=ticker)
+                                         ticker=ticker, contexte=ctx)
         if X_live.empty:
-            return None
-        _, prob = model.predict_latest(X_live)
+            return []
         bar_date = str(df.index[-1].date())
-        log.debug(f"    [{ticker}] séance {bar_date} | prob={prob:.2%}")
+        prix_ref = float(df["close"].iloc[-1])
 
-        # Règle d'entrée (seuil + bonus de régime) — identique au backtest
         rules = self._rules
-        if not strat.wants_entry(prob, p, rules):
-            if prob >= p.min_probability and self._once(f"regime-skip-{ticker}-{bar_date}"):
-                log.info(f"    [{ticker}] prob {prob:.0%} < seuil {strat.entry_threshold(p, rules):.0%} "
-                         f"— écarté (régime {rules['regime']})")
-            return None
+        candidats = []
+        for modele in self._modeles():
+            model = self._get_or_train_model(ticker, X, y, modele)
+            if model is None:
+                continue
+            _, prob = model.predict_latest(X_live)
+            log.debug(f"    [{ticker}] {modele} séance {bar_date} | prob={prob:.2%}")
+            if self.journal is not None:
+                self.journal.noter_prevision(bar_date, ticker, modele, prob, prix_ref)
+            # Règle d'entrée (seuil + bonus de régime) — identique au backtest
+            if not strat.wants_entry(prob, p, rules):
+                if prob >= p.min_probability and self._once(f"regime-skip-{ticker}-{modele}-{bar_date}"):
+                    log.info(f"    [{ticker}] {modele} prob {prob:.0%} < seuil "
+                             f"{strat.entry_threshold(p, rules):.0%} — écarté (régime {rules['regime']})")
+                continue
+            candidats.append({"ticker": ticker, "modele": modele, "prob": float(prob),
+                              "model": model, "df": df, "X_live": X_live,
+                              "bar_date": bar_date, "prix_ref": prix_ref})
+        return candidats
+
+    def _noter_signal(self, c: dict, execute: bool, motif: str = "") -> None:
+        if self.journal is not None:
+            self.journal.noter_signal(c["bar_date"], c["ticker"], c["modele"], c["prob"],
+                                      c["prix_ref"], execute, motif)
+
+    def _taille_ml(self, c: dict, broker: str, equity: float, entry_price: float,
+                   asset_type: str, atr: Optional[float]):
+        """Ordre dimensionné pour le candidat `c`, ou (None, raison).
+        Mode historique : Kelly d'origine. Mode kelly_reel : quart de Kelly réel
+        du modèle, plafonné, borné par la poche du modèle sur ce compte."""
+        rules = self._rules
+        ticker, prob = c["ticker"], c["prob"]
+        if not self.sizing.kelly_reel:
+            return self.risk.size_position(
+                ticker=ticker, side="buy", entry_price=entry_price,
+                capital=strat.position_capital(equity, rules),
+                win_prob=prob, asset_type=asset_type, atr=atr), ""
+        prix = getattr(self, "_prix_courants", None) or {}
+        miennes = [(t, e) for t, e in self.book.items()
+                   if e.get("broker", "alpaca") == broker and PositionsBook.modele_de(e) == c["modele"]]
+        investi = sum(float(e.get("qty") or 0) * float(prix.get(t) or e.get("entry_price") or 0)
+                      for t, e in miennes)
+        montant, raison = strat.montant_entree_ml(
+            capital=equity, prob=prob, modele=c["modele"], sz=self.sizing, rules=rules,
+            investi_modele=investi, positions_modele=len(miennes))
+        if montant <= 0:
+            return None, raison
+        q = self.sizing.poche(c["modele"])
+        k = strat.kelly_reel(prob, q.avg_win, q.avg_loss, self.sizing.kelly_fraction)
+        order = self.risk.size_position(
+            ticker=ticker, side="buy", entry_price=entry_price, capital=equity,
+            win_prob=prob, asset_type=asset_type, atr=atr,
+            target_notional=montant, kelly_f=round(k, 4))
+        if order.qty < 1:
+            return None, f"{montant:,.0f} ne paie pas 1 titre à {entry_price:,.2f}"
+        return order, ""
+
+    def _executer_groupe(self, groupe: dict, risk_state: RiskState) -> Optional[dict]:
+        """Un titre signalé par un ou deux modèles → UNE seule position, attribuée
+        au modèle de plus forte proba (repli sur l'autre si sa poche est pleine).
+        Chaque signal va au journal, exécuté ou non (avec le motif)."""
+        p = self.params
+        ticker = groupe["ticker"]
+        c0 = groupe["candidats"][0]
+        df, X_live, bar_date = c0["df"], c0["X_live"], c0["bar_date"]
 
         # Destination
         is_forex   = "=X" in ticker
         broker     = _broker_of(ticker)
         asset_type = "forex" if is_forex else "stock"
+        dest = None
         if broker == "ibkr" and not self.TRADE_IBKR:
-            return self._signal_only(ticker, bar_date, prob, model, "IBKR désactivé")
-        if is_forex and not self._forex_allowed():
-            return self._signal_only(ticker, bar_date, prob, model, "permission forex IBKR en attente")
-        if broker not in getattr(self, "_brokers_ok", {"alpaca"}):
-            return self._signal_only(ticker, bar_date, prob, model,
-                                     f"{broker.upper()} non connecté (IB Gateway éteint ?)")
+            dest = "IBKR désactivé"
+        elif is_forex and not self._forex_allowed():
+            dest = "permission forex IBKR en attente"
+        elif broker not in getattr(self, "_brokers_ok", {"alpaca"}):
+            dest = f"{broker.upper()} non connecté (IB Gateway éteint ?)"
+        if dest:
+            for c in groupe["candidats"]:
+                self._noter_signal(c, False, dest)
+            return self._signal_only(ticker, bar_date, c0["prob"], c0["model"], dest)
 
         # Prix d'entrée estimé (contrôlé contre la dernière clôture)
         last_close = float(df["close"].iloc[-1])
         entry_price = self._live_price(ticker, last_close)
         if entry_price is None:
+            for c in groupe["candidats"]:
+                self._noter_signal(c, False, "prix temps réel incohérent")
             return None
 
         # Taille : fraction Kelly du CAPITAL du compte (× régime), bornée par le budget
@@ -952,11 +1109,25 @@ class MLBot:
         if "atr_14" in X_live.columns:
             v = float(X_live["atr_14"].iloc[-1])
             atr = v if v > 0 else None
-        order = self.risk.size_position(
-            ticker=ticker, side="buy", entry_price=entry_price,
-            capital=strat.position_capital(equity, rules),
-            win_prob=prob, asset_type=asset_type, atr=atr,
-        )
+        choisi, order, motifs = None, None, {}
+        for c in groupe["candidats"]:
+            o, motif = self._taille_ml(c, broker, equity, entry_price, asset_type, atr)
+            if o is not None:
+                choisi, order = c, o
+                break
+            motifs[c["modele"]] = motif
+        if choisi is None:
+            for c in groupe["candidats"]:
+                self._noter_signal(c, False, motifs.get(c["modele"], "non retenu"))
+            if self._once(f"poche-{ticker}-{bar_date}"):
+                log.info(f"    [{ticker}] signal non retenu : " + " ; ".join(
+                    f"{m} {motif}" for m, motif in motifs.items()))
+            return None
+        for c in groupe["candidats"]:
+            if c is not choisi:
+                self._noter_signal(c, False, f"même titre, attribué à {choisi['modele']} "
+                                             f"(proba {choisi['prob']:.0%})")
+        prob, model, modele = choisi["prob"], choisi["model"], choisi["modele"]
         state_b = RiskState(
             capital_total=equity, cash_available=max(budget, 0.0),
             deployed=risk_state.deployed, exposure_pct=risk_state.exposure_pct,
@@ -968,9 +1139,10 @@ class MLBot:
             order = self.risk.approve(order, state_b, book_pos,
                                       self._price_matrix(list(book_pos) + [ticker]))
         if not order.approved or order.qty < 1:
+            raison = order.reject_reason or "budget insuffisant pour 1 titre"
+            self._noter_signal(choisi, False, raison)
             if self._once(f"reject-{ticker}-{bar_date}"):
-                log.info(f"    [{ticker}] signal {prob:.0%} non retenu : "
-                         f"{order.reject_reason or 'budget insuffisant pour 1 titre'}")
+                log.info(f"    [{ticker}] signal {prob:.0%} non retenu : {raison}")
             return None
 
         # Alerte signal : UNE par titre et par séance (avant : à chaque cycle)
@@ -978,18 +1150,23 @@ class MLBot:
 
         # ── Garde-fous d'exécution ───────────────────────────────────────
         if not self._market_open(ticker):
+            self._noter_signal(choisi, False, "en attente de l'ouverture du marché")
             log.debug(f"    [{ticker}] signal valide — exécution à l'ouverture")
             return None
         if self._cycle_orders >= p.max_orders_per_cycle:
+            self._noter_signal(choisi, False, "plafond d'ordres du cycle")
             log.info(f"    [{ticker}] Plafond {p.max_orders_per_cycle} ordres/cycle atteint — reporté")
             return None
         if len(self.book) + self._cycle_orders >= p.max_positions:
+            self._noter_signal(choisi, False, f"{p.max_positions} positions ML déjà ouvertes")
             log.info(f"    [{ticker}] {p.max_positions} positions ML déjà ouvertes — skip")
             return None
         if order.notional < p.min_order_notional:
+            self._noter_signal(choisi, False, "ordre dérisoire")
             log.info(f"    [{ticker}] Ordre dérisoire (${order.notional:,.0f}) — skip")
             return None
         if order.notional > budget:
+            self._noter_signal(choisi, False, f"cash {broker} insuffisant")
             log.info(f"    [{ticker}] Cash {broker} insuffisant (reste ${budget:,.0f}) — skip")
             return None
 
@@ -999,15 +1176,18 @@ class MLBot:
         if self.garde_fous is not None:
             refus = self.garde_fous.verifier_entree(now, order.notional, equity, expo.get(broker, 0.0))
             if refus:
+                self._noter_signal(choisi, False, f"garde-fou : {refus}")
                 log.warning(f"    [{ticker}] Garde-fou : {refus} — ordre non passé")
                 return None
 
         # Exécution
         result = self.engine.execute_signal(order, dry_run=self.dry_run)
         if result.get("status") not in _OK_STATUSES:
+            self._noter_signal(choisi, False, "exécution échouée")
             log.warning(f"    [{ticker}] Exécution échouée : "
                         f"{result.get('error') or result.get('status') or 'statut inconnu'}")
             return None
+        self._noter_signal(choisi, not self.dry_run, "simulation" if self.dry_run else "")
 
         self.alerts.order_executed(result)
         if not self.dry_run:
@@ -1026,19 +1206,20 @@ class MLBot:
                           entry_price=float(result.get("entry_price") or entry_price),
                           stop=order.stop_loss, take=order.take_profit,
                           entry_date=datetime.now(timezone.utc).date().isoformat(),
-                          order_id=str(result.get("order_id", "")))
+                          order_id=str(result.get("order_id", "")), modele=modele)
+            self._flux(modele, broker, ticker, order.notional)
             try:
                 from trading_engine import log_trade
                 log_trade(ticker, order.side, order.notional,
                           score=int(prob * 100), order=result,
-                          ia_reason=f"Bot ML ({broker})")
+                          ia_reason=f"Bot ML {modele} ({broker})")
             except Exception:
                 log.debug("trade_log non mis à jour", exc_info=True)
         self._cycle_budget[broker] = budget - order.notional
         self._cycle_orders += 1
         log.info(
             f"  ✅ [{ticker}] Ordre {'[DRY-RUN] ' if self.dry_run else ''}exécuté "
-            f"({broker}) — {order.qty} × ${entry_price:,.2f} = ${order.notional:,.0f} "
+            f"({broker}, {modele}) — {order.qty} × ${entry_price:,.2f} = ${order.notional:,.0f} "
             f"| prob={prob:.0%} | ordre {self._cycle_orders}/{p.max_orders_per_cycle} du cycle"
         )
         return result
@@ -1129,54 +1310,67 @@ class MLBot:
         ticker: str,
         X:      object,
         y:      object,
+        modele: str = "xgb",
     ) -> Optional[MLModel]:
         """
-        Charge le modèle depuis le disque ou l'entraîne si nécessaire.
-        L'âge d'un modèle chargé est sa VRAIE date d'entraînement (avant : l'heure
-        du chargement → un modèle de plusieurs mois passait pour neuf à chaque
-        redémarrage). Un modèle entraîné sur d'autres colonnes est ré-entraîné.
+        Charge le modèle (`modele` : xgb ou logit) depuis le disque ou l'entraîne
+        si nécessaire. L'âge d'un modèle chargé est sa VRAIE date d'entraînement.
+        Un modèle entraîné sur d'autres colonnes (ex. features relatives activées
+        depuis) ne fait jamais planter le bot : il est ré-entraîné sur-le-champ,
+        avec une alerte ; si l'entraînement échoue, le titre est ignoré.
         """
         now = datetime.now(timezone.utc)
         retrain_delta = timedelta(hours=self.params.retrain_interval_h)
+        cle = ticker if modele == "xgb" else f"{ticker}#{modele}"
 
-        if ticker not in self.models:
+        if cle not in self.models:
             try:
-                m = MLModel.load(ticker, "xgb")
+                m = MLModel.load(ticker, modele)
                 if list(m.feature_names_in or []) == list(X.columns):
-                    self.models[ticker] = m
-                    self.last_train[ticker] = self._model_saved_at(ticker) or datetime.min.replace(tzinfo=timezone.utc)
-                    log.debug(f"    [{ticker}] Modèle chargé depuis le disque")
+                    self.models[cle] = m
+                    self.last_train[cle] = self._model_saved_at(ticker, modele) \
+                        or datetime.min.replace(tzinfo=timezone.utc)
+                    log.debug(f"    [{ticker}] Modèle {modele} chargé depuis le disque")
+                else:
+                    log.warning(f"    [{ticker}] Modèle {modele} entraîné sur d'autres features "
+                                f"({len(m.feature_names_in or [])} colonnes, {len(X.columns)} attendues) "
+                                f"— ré-entraînement")
+                    if self._once("modeles-incompatibles", now):
+                        self._system_alert("🔁 Modèles incompatibles",
+                                           "Des modèles enregistrés ne correspondent plus aux features "
+                                           "de la config (features relatives ?) : ré-entraînement "
+                                           "automatique au fil du cycle.")
             except FileNotFoundError:
                 pass   # sera entraîné ci-dessous
             except Exception as e:
-                log.warning(f"    [{ticker}] Modèle illisible ({e}) — ré-entraînement")
+                log.warning(f"    [{ticker}] Modèle {modele} illisible ({e}) — ré-entraînement")
 
-        last = self.last_train.get(ticker, datetime.min.replace(tzinfo=timezone.utc))
+        last = self.last_train.get(cle, datetime.min.replace(tzinfo=timezone.utc))
         if self._heure_entrainement is not None:
             # Entraînement de nuit : en séance, on n'entraîne QUE le modèle absent
             # ou incompatible ; un modèle simplement âgé attend la fenêtre de nuit
-            needs_train = ticker not in self.models
+            needs_train = cle not in self.models
             if not needs_train and (now - last) >= retrain_delta + timedelta(hours=24) \
-                    and self._once(f"modele-age-{ticker}", now):
-                log.warning(f"    [{ticker}] modèle de {(now - last).total_seconds() / 3600:.0f} h "
+                    and self._once(f"modele-age-{cle}", now):
+                log.warning(f"    [{ticker}] modèle {modele} de {(now - last).total_seconds() / 3600:.0f} h "
                             f"— entraînement de nuit manqué ?")
         else:
-            needs_train = ticker not in self.models or (now - last) >= retrain_delta
+            needs_train = cle not in self.models or (now - last) >= retrain_delta
 
         if needs_train:
-            log.info(f"    [{ticker}] Entraînement du modèle...")
+            log.info(f"    [{ticker}] Entraînement du modèle {modele}...")
             try:
-                model = MLModel(model_type="xgb")
+                model = MLModel(model_type=modele)
                 model.train(X, y)
                 model.save(ticker)
-                self.models[ticker]     = model
-                self.last_train[ticker] = now
-                log.info(f"    [{ticker}] Modèle entraîné et sauvegardé")
+                self.models[cle]     = model
+                self.last_train[cle] = now
+                log.info(f"    [{ticker}] Modèle {modele} entraîné et sauvegardé")
             except Exception as e:
-                log.warning(f"    [{ticker}] Échec entraînement : {e}")
-                return self.models.get(ticker)
+                log.warning(f"    [{ticker}] Échec entraînement {modele} : {e}")
+                return self.models.get(cle)
 
-        return self.models.get(ticker)
+        return self.models.get(cle)
 
     def _retrain_all(self, universes: dict[str, list[str]],
                      age_min_h: Optional[float] = None) -> int:
@@ -1185,32 +1379,41 @@ class MLBot:
         p = self.params
         now = datetime.now(timezone.utc)
         macro = self._fetch_macro_safe(now)
+        self._preparer_contextes(universes)
         n = 0
         for pocket, tickers in universes.items():
             for ticker in tickers:
                 if not self._running and age_min_h is not None:
                     log.info("  Entraînement interrompu (arrêt demandé)")
                     return n
-                if age_min_h is not None:
-                    saved = self._model_saved_at(ticker)
-                    if saved and (now - saved).total_seconds() < age_min_h * 3600:
-                        continue
+                a_faire = []
+                for modele in self._modeles():
+                    if age_min_h is not None:
+                        saved = self._model_saved_at(ticker, modele)
+                        if saved and (now - saved).total_seconds() < age_min_h * 3600:
+                            continue
+                    a_faire.append(modele)
+                if not a_faire:
+                    continue
                 battement.battre(f"entraînement {ticker}")
                 try:
-                    log.info(f"  Entraînement [{ticker}]...")
+                    log.info(f"  Entraînement [{ticker}] ({', '.join(a_faire)})...")
                     df = self.pipeline.fetch_ohlcv(ticker, period=p.history_period)
                     if df.empty or len(df) < 200:
                         continue
                     X, y = self.fe.build_feature_matrix(df, macro, forward_days=p.forward_days,
-                                                        threshold=p.target_threshold, ticker=ticker)
+                                                        threshold=p.target_threshold, ticker=ticker,
+                                                        contexte=(self._contextes or {}).get(ticker))
                     if X.empty:
                         continue
-                    model = MLModel(model_type="xgb")
-                    model.train(X, y)
-                    model.save(ticker)
-                    self.models[ticker] = model
-                    self.last_train[ticker] = datetime.now(timezone.utc)
-                    n += 1
+                    for modele in a_faire:
+                        model = MLModel(model_type=modele)
+                        model.train(X, y)
+                        model.save(ticker)
+                        cle = ticker if modele == "xgb" else f"{ticker}#{modele}"
+                        self.models[cle] = model
+                        self.last_train[cle] = datetime.now(timezone.utc)
+                        n += 1
                 except Exception as e:
                     log.warning(f"  [{ticker}] Erreur entraînement : {e}")
         return n
@@ -1438,6 +1641,500 @@ class MLBot:
         self.tracker.generate_html_report()
         self.last_daily = datetime.now(timezone.utc)
         log.info("Rapport HTML quotidien généré")
+
+    # ── Satellite ML : flux, réduction au plafond, migration ────────────────
+
+    def _flux(self, poche: str, compte: str, ticker: str, montant: float) -> None:
+        """Flux d'une poche (achat +, vente −) pour le P&L du rapport mensuel.
+        Avant la première photo des poches, rien : la photo les compte déjà."""
+        if self.suivi is None or self.dry_run or not montant:
+            return
+        try:
+            if self.suivi.a_des_flux():
+                self.suivi.flux(poche, compte, ticker, montant)
+        except Exception as e:
+            log.debug(f"flux de poche non noté : {e}")
+
+    def _reduire_au_plafond(self, prices: dict[str, float]) -> None:
+        """Toute position ML de plus de seuil_reduction × plafond est ramenée au
+        plafond : stop et objectif annulés puis reposés aux MÊMES prix sur la
+        quantité restante. Une sortie : jamais bloquée par les limites d'achat."""
+        sz = self.sizing
+        if not sz.kelly_reel:
+            return
+        for t, e in self.book.items():
+            broker = e.get("broker", "alpaca")
+            if broker not in getattr(self, "_brokers_ok", {"alpaca"}):
+                continue
+            px = float(prices.get(t) or 0)
+            equite = float((getattr(self, "_broker_equity", {}) or {}).get(broker, 0))
+            vend = strat.quantite_a_vendre(float(e.get("qty") or 0), px, equite, sz)
+            if vend <= 0:
+                continue
+            garde = int(float(e.get("qty") or 0)) - vend
+            if not self._market_open(t):
+                if self._once(f"reduc-attente-{t}"):
+                    log.info(f"  ✂️ {t} : {vend} titre(s) à vendre pour revenir au plafond — "
+                             f"à l'ouverture du marché")
+                continue
+            if self.dry_run:
+                if self._once(f"reduc-{t}"):
+                    log.info(f"  ✂️ [SIMULATION] {t} ramené au plafond : −{vend}, reste {garde}")
+                continue
+            try:
+                self.engine.reduire_position(dict(e, ticker=t), vend, dry_run=False)
+            except Exception as ex:
+                log.warning(f"    [{t}] Réduction au plafond impossible : {ex}")
+                continue
+            if garde >= 1:
+                self.book.maj(t, qty=float(garde), qty_commandee=float(garde))
+            else:
+                self.book.remove(t)
+            self._protect_checked[t] = time.monotonic()
+            self._flux(PositionsBook.modele_de(e), broker, t, -vend * px)
+            msg = (f"{t} ({broker}) : −{vend} titres au marché, reste {garde} (≈ {garde * px:,.0f}) ; "
+                   f"plafond {sz.plafond_position:.0%} du compte = {sz.plafond_position * equite:,.0f}. "
+                   f"Stop {float(e.get('stop') or 0):.2f} et objectif {float(e.get('take') or 0):.2f} "
+                   f"reposés sur {garde} titre(s).")
+            log.info("  ✂️ Réduction au plafond — " + msg)
+            self._system_alert("✂️ Position ramenée au plafond", msg)
+
+    def _migrer(self, positions: list[dict]) -> None:
+        """Migration UNIQUE (revue de novembre 2026), journalisée dans
+        /data/noyau.json et idempotente : les positions ML de
+        noyau.migration_vers_noyau (GLD, PANX.PA) passent au noyau (stop et
+        objectif annulés, retirées du registre) ; les autres positions ML sont
+        rattachées à xgb et leur quantité recalée sur le courtier (reste d'un
+        remplissage partiel, ex. AVGO 6 → 9)."""
+        p = self.noyau_params
+        if self.etat_noyau is None or not p.actif:
+            return
+        faites = self.etat_noyau.migration_faite()
+        if faites.get("_terminee"):
+            return
+        lus = getattr(self, "_brokers_ok", set())
+        held = {pp.get("symbol"): pp for pp in positions if pp.get("symbol")}
+        registre = dict(self.book.items())
+        reste = False
+        for t in p.migration_vers_noyau:
+            if t in faites:
+                continue
+            e = registre.get(t)
+            if e is None:
+                if not self.dry_run:
+                    self.etat_noyau.noter_migration(t, {"statut": "absente du registre"})
+                continue
+            broker = e.get("broker", "alpaca")
+            if broker not in lus:
+                reste = True
+                continue
+            if self.dry_run:
+                if self._once(f"migr-{t}"):
+                    log.info(f"  [SIMULATION] Migration {t} → noyau (stop/objectif annulés, "
+                             f"retiré du registre ML)")
+                reste = True
+                continue
+            try:
+                courtier = self.engine.route(t)
+                courtier._cancel_orders_for(t)
+                restants = [o for o in courtier.get_open_orders(t)
+                            if str(o.get("side", "")).lower() == "sell"]
+            except Exception as ex:
+                log.warning(f"  Migration {t} : annulation impossible ({ex}) — nouvel essai au prochain cycle")
+                reste = True
+                continue
+            if restants:
+                log.info(f"  Migration {t} : {len(restants)} ordre(s) encore ouvert(s) — "
+                         f"vérification au prochain cycle")
+                reste = True
+                continue
+            self.book.remove(t)
+            self._protect_checked.pop(t, None)
+            px = float((held.get(t) or {}).get("current_price") or e.get("entry_price") or 0)
+            valeur = float(e.get("qty") or 0) * px
+            self._flux(PositionsBook.modele_de(e), broker, t, -valeur)
+            self._flux("noyau", broker, t, valeur)
+            self.etat_noyau.noter_migration(t, {"statut": "migrée", "broker": broker,
+                                                "qty": e.get("qty"), "stop": e.get("stop"),
+                                                "take": e.get("take"), "valeur": round(valeur, 2)})
+            msg = (f"{t} ×{float(e.get('qty') or 0):g} ({broker}) : stop et objectif annulés, retiré du "
+                   f"registre ML. Compté désormais dans la ligne du noyau, sans stop.")
+            log.info("  🔀 Migration vers le noyau — " + msg)
+            self._system_alert("🔀 Migration vers le noyau", msg)
+
+        if self.dry_run:
+            return
+        noyau_syms = noy.univers_global(p)
+        for t, e in self.book.items():
+            broker = e.get("broker", "alpaca")
+            champs = {}
+            if not e.get("modele"):
+                champs["modele"] = "xgb"
+            if not e.get("qty_commandee"):
+                if broker not in lus:
+                    reste = True
+                else:
+                    bq = abs(float((held.get(t) or {}).get("qty") or 0))
+                    q = float(e.get("qty") or 0)
+                    if t not in noyau_syms and bq > q:
+                        champs.update(qty=bq)
+                        log.warning(f"  Registre : {t} {q:g} → {bq:g} titres (reste d'un remplissage "
+                                    f"partiel jamais recalé)")
+                    champs["qty_commandee"] = max(bq if t not in noyau_syms else 0.0, q)
+            if champs:
+                self.book.maj(t, **champs)
+        if not reste:
+            self.etat_noyau.noter_migration("_terminee", {
+                "positions_ml": {t: {"modele": PositionsBook.modele_de(e), "qty": e.get("qty")}
+                                 for t, e in self.book.items()}})
+            log.info("  Migration terminée : " + ", ".join(
+                f"{t} ({PositionsBook.modele_de(e)})" for t, e in self.book.items()))
+
+    # ── Noyau d'allocation ────────────────────────────────────────────────
+
+    def _controle_ibkr_noyau(self) -> dict:
+        """Une fois : devise de base du compte IBKR et qualifyContracts de chaque
+        ligne UCITS. Contrat non résolu → ligne sautée + alerte, jamais de plantage."""
+        if self._noyau_ibkr is not None:
+            return self._noyau_ibkr
+        p = self.noyau_params
+        inv = noy.univers(p, "ibkr")
+        try:
+            ib = self.engine.ibkr
+            devise = ib.devise_base()
+            if devise and devise != p.devise_ibkr:
+                res = {"ok": False, "exclues": set(),
+                       "raison": f"devise de base {devise} ≠ {p.devise_ibkr} (lignes de la table)"}
+                self._system_alert("⚠️ Noyau IBKR désactivé",
+                                   f"Compte IBKR en {devise}, lignes du noyau en {p.devise_ibkr} : "
+                                   f"aucun ordre du noyau sur IBKR (table noyau.lignes.ibkr à revoir).")
+            else:
+                resultats = ib.verifier_contrats(sorted(inv))
+                ko = {t: r for t, r in resultats.items() if r}
+                res = {"ok": True, "exclues": {inv[t] for t in ko}, "raison": ""}
+                log.info(f"  Noyau IBKR : devise {devise}, {len(resultats) - len(ko)}/{len(resultats)} "
+                         f"contrats résolus" + (f" — sautés : {', '.join(ko)}" if ko else ""))
+                if ko:
+                    self._system_alert("⚠️ Contrats IBKR non résolus",
+                                       f"{', '.join(f'{t} ({r})' for t, r in ko.items())} : ligne(s) "
+                                       f"du noyau sautée(s) sur IBKR. Le reste continue.")
+        except Exception as e:
+            log.warning(f"  Noyau IBKR : contrôle impossible ({e}) — nouvel essai au prochain cycle")
+            return {"ok": False, "exclues": set(), "raison": str(e)}
+        self._noyau_ibkr = res
+        return res
+
+    def _prix_noyau(self, sym: str) -> Optional[float]:
+        try:
+            import yfinance as yf
+            px = float(yf.Ticker(sym).fast_info.last_price)
+            if px > 0:
+                return px
+        except Exception:
+            pass
+        return self._last_close(sym)
+
+    def _etat_noyau_compte(self, compte: str, positions: list[dict]) -> Optional[noy.EtatCompte]:
+        p = self.noyau_params
+        equite = float((getattr(self, "_broker_equity", {}) or {}).get(compte, 0))
+        cash = float((getattr(self, "_broker_cash", {}) or {}).get(compte, 0))
+        if equite <= 0:
+            return None
+        prix_pos = {pp["symbol"]: float(pp.get("current_price") or 0) for pp in positions
+                    if pp.get("broker") == compte and pp.get("symbol")}
+        prix_supp = {}
+        for s in noy.univers(p, compte):
+            if not prix_pos.get(s):
+                px = self._prix_noyau(s)
+                if px:
+                    prix_supp[s] = px
+        investi_ml = sum(float(e.get("qty") or 0) * float(prix_pos.get(t) or e.get("entry_price") or 0)
+                         for t, e in self.book.items() if e.get("broker", "alpaca") == compte)
+        if compte == "alpaca":
+            fractionnaire = all(self.engine.alpaca.est_fractionnable(s) for s in noy.univers(p, compte))
+            exclues = set()
+        else:
+            fractionnaire = False
+            exclues = set(self._controle_ibkr_noyau().get("exclues") or set())
+        return noy.etat_compte(p, compte, valeur_nette=equite, cash=cash, positions=positions,
+                               prix_supp=prix_supp, fractionnaire=fractionnaire, exclues=exclues,
+                               reserve=noy.reserve_cash(p, equite, investi_ml))
+
+    def _cycle_noyau(self, now: datetime, positions: list[dict]) -> None:
+        """Tranches de montée en charge, rééquilibrage mensuel ou de régime, compte
+        par compte, pendant la séance du marché concerné. Chaque ligne envoyée est
+        notée aussitôt dans /data/noyau.json : jamais renvoyée après un redémarrage."""
+        if not self.noyau_params.actif or self.etat_noyau is None:
+            return
+        jour = now.astimezone(PARIS).date()
+        for compte in noy.COMPTES:
+            try:
+                self._noyau_compte(compte, now, jour, positions)
+            except Exception as e:
+                log.warning(f"  Noyau {compte} : erreur ({e})", exc_info=True)
+
+    _ESSAIS_MAX = 3
+
+    def _noyau_compte(self, compte: str, now: datetime, jour, positions: list[dict]) -> None:
+        p = self.noyau_params
+        if compte not in getattr(self, "_brokers_ok", set()):
+            return
+        if compte == "ibkr" and (not self.TRADE_IBKR or not self._controle_ibkr_noyau().get("ok")):
+            return
+        action, info = noy.action_du_jour(p, self.etat_noyau.compte(compte), jour)
+        if action == "rien":
+            return
+        if not self._market_open(noy.symbole(p, compte, "SPY")):
+            return
+        e = self._etat_noyau_compte(compte, positions)
+        if e is None:
+            return
+        regime = self._regime_noyau
+        ordres = noy.planifier(p, action, info, e, regime)
+        cle = self.etat_noyau.cle_operation(action, info)
+        libelle = {"tranche": f"tranche {info.get('k')}/{len(p.tranches)}",
+                   "mensuel": f"rééquilibrage mensuel {info.get('mois')}",
+                   "regime": f"rééquilibrage du régime {regime}",
+                   "defensif": f"mouvements défensifs du régime {regime}"}.get(action, action)
+        if self.dry_run:
+            if self._once(f"noyau-{compte}-{cle}", now):
+                log.info(f"  🧱 [SIMULATION] Noyau {compte} — {libelle} : "
+                         + (" | ".join(o.texte() for o in ordres) or "aucun ordre"))
+            return
+        essais = self.__dict__.setdefault("_essais_noyau", {})
+        expo = self.__dict__.setdefault("_expo", {})
+        equite = float(self._broker_equity.get(compte, 0))
+        envoyes, refus, incomplet = [], [], False
+        for o in ordres:
+            if self.etat_noyau.statut_ligne(compte, cle, o.ligne):
+                continue                                  # déjà traitée (redémarrage)
+            battement.battre(f"noyau {compte} {o.symbole}")
+            if o.sens == "buy" and self.garde_fous is not None:
+                r = self.garde_fous.verifier_entree(now, o.montant, equite, expo.get(compte, 0.0),
+                                                    noyau=True)
+                if r:
+                    refus.append(f"{o.symbole} : {r}")
+                    self.etat_noyau.noter_ligne(compte, cle, o.ligne, f"refusé : {r}")
+                    continue
+            try:
+                res = self.engine.ordre_simple(o.symbole, o.sens, quantite=o.quantite,
+                                               notionnel=o.notionnel)
+            except Exception as ex:
+                k = (compte, cle, o.ligne)
+                essais[k] = essais.get(k, 0) + 1
+                if essais[k] >= self._ESSAIS_MAX:
+                    refus.append(f"{o.symbole} : échec ({ex})")
+                    self.etat_noyau.noter_ligne(compte, cle, o.ligne, f"échec : {type(ex).__name__}")
+                else:
+                    incomplet = True
+                    log.warning(f"  Noyau {compte} {o.symbole} : échec ({ex}) — nouvel essai au prochain cycle")
+                continue
+            statut = str(res.get("status", ""))
+            if statut == "refuse_arret":
+                log.info("  Noyau : interrupteur d'arrêt activé entre-temps — reste reporté")
+                return
+            if statut == "rejected":
+                refus.append(f"{o.symbole} : {res.get('error', 'rejeté')}")
+                self.etat_noyau.noter_ligne(compte, cle, o.ligne, "rejeté")
+                continue
+            self.etat_noyau.noter_ligne(compte, cle, o.ligne, "envoyé")
+            envoyes.append(o)
+            if o.sens == "buy":
+                if self.garde_fous is not None:
+                    self.garde_fous.noter_achat(now)
+                expo[compte] = expo.get(compte, 0.0) + o.montant
+            else:
+                expo[compte] = expo.get(compte, 0.0) - o.montant
+            self._flux("noyau", compte, o.symbole, o.montant if o.sens == "buy" else -o.montant)
+            try:
+                from trading_engine import log_trade
+                log_trade(o.symbole, o.sens, o.montant, score=0, order=res,
+                          ia_reason=f"Noyau ({libelle})")
+            except Exception:
+                log.debug("trade_log non mis à jour", exc_info=True)
+        if incomplet:
+            return
+        self.etat_noyau.terminer(compte, action, info, jour)
+        dev = noy.DEVISES.get(compte, "")
+        log.info(f"  🧱 Noyau {compte} — {libelle} : {len(envoyes)} ordre(s), {len(refus)} refus")
+        if envoyes or refus:
+            texte = "\n".join(["• " + o.texte() for o in envoyes] or ["aucun ordre envoyé"])
+            if refus:
+                texte += "\nRefusés / sautés :\n" + "\n".join(f"• {r}" for r in refus)
+            total = sum(o.montant for o in envoyes if o.sens == "buy")
+            self.alerts.notifier(f"🧱 Noyau {compte.upper()} — {libelle}",
+                                 texte + f"\nAchats : {total:,.0f} {dev}".replace(",", " "),
+                                 categorie="ORDRE", couleur="info", toujours=True)
+
+    def _regime_macro(self, macro, now: datetime, positions: list[dict]) -> None:
+        """Régime macro du noyau (Brent, VIX, 10 ans US) ; à chaque changement,
+        message Telegram avec la cause et les ordres prévus."""
+        if not self.noyau_params.actif or self.etat_noyau is None:
+            return
+        try:
+            hist = regime_macro.historique_quotidien(macro)
+            ok = (chemins.DONNEES / "desescalade_ok").exists()
+            dec = regime_macro.evaluer(self._regime_noyau, hist, ok,
+                                       regime_macro.SeuilsRegime.from_config(self.cfg))
+        except Exception as e:
+            log.warning(f"  Régime macro non évalué : {e}")
+            return
+        self._dernier_regime_macro = dec.valeurs
+        if not dec.change:
+            return
+        avant, self._regime_noyau = self._regime_noyau, dec.etat
+        if not self.dry_run:
+            self.etat_noyau.changer_regime(dec.etat, dec.cause, now)
+        v = dec.valeurs
+        lignes = [f"{dec.cause}.",
+                  f"Dernières valeurs ({v.get('date')}) : Brent {v.get('brent')}, VIX {v.get('vix')}, "
+                  f"10 ans {v.get('taux_10a')} %.",
+                  "Cibles : " + ", ".join(f"{k} {w:.0%}" for k, w in
+                                          noy.cibles(self.noyau_params, dec.etat).items())]
+        if dec.etat == "escalade":
+            lignes.append("Aucune nouvelle entrée ML ; les positions ouvertes gardent leurs stops.")
+        lignes.append("Ordres prévus à la prochaine séance de chaque marché :")
+        for compte in noy.COMPTES:
+            try:
+                e = self._etat_noyau_compte(compte, positions) \
+                    if compte in getattr(self, "_brokers_ok", set()) else None
+                if e is None:
+                    lignes.append(f"  {compte} : compte non lu")
+                    continue
+                act, info = noy.action_du_jour(self.noyau_params, self.etat_noyau.compte(compte),
+                                               now.astimezone(PARIS).date())
+                if act not in ("regime", "defensif"):
+                    act = "defensif"
+                ordres = noy.planifier(self.noyau_params, act, info, e, dec.etat)
+                lignes += [f"  {o.texte()}" for o in ordres] or [f"  {compte} : aucun ordre"]
+            except Exception as ex:
+                lignes.append(f"  {compte} : aperçu impossible ({ex})")
+        texte = "\n".join(lignes)
+        log.warning(f"🧭 Régime macro : {avant} → {dec.etat} — {dec.cause}")
+        self.alerts.notifier(f"🧭 Régime macro : {avant} → {dec.etat}", texte,
+                             categorie="MARCHE",
+                             couleur="critical" if dec.etat == "escalade" else "warning",
+                             toujours=True)
+
+    # ── Suivi des poches, journal des signaux, rapport mensuel ───────────
+
+    def _valeurs_poches(self, positions: list[dict]) -> dict:
+        p = self.noyau_params
+        out = {q: {c: 0.0 for c in noy.COMPTES} for q in ("noyau", "xgb", "logit")}
+        livre = dict(self.book.items())
+        for pp in positions:
+            c, s = pp.get("broker"), pp.get("symbol")
+            if c not in noy.COMPTES or not s:
+                continue
+            mv = float(pp.get("market_value") or 0)
+            if s in livre:
+                m = PositionsBook.modele_de(livre[s])
+                if m in out:
+                    out[m][c] += min(mv, float(livre[s].get("qty") or 0) * float(pp.get("current_price") or 0))
+            elif s in noy.univers(p, c):
+                out["noyau"][c] += mv
+        return {q: {c: round(v, 2) for c, v in d.items()} for q, d in out.items()}
+
+    def _suivi_poches(self, positions: list[dict], now: datetime) -> None:
+        if self.suivi is None or not self.noyau_params.actif:
+            return
+        try:
+            valeurs = self._valeurs_poches(positions)
+            eq = dict(getattr(self, "_broker_equity", {}) or {})
+            cash = dict(getattr(self, "_broker_cash", {}) or {})
+            if not self.dry_run:
+                self.suivi.initialiser(valeurs)
+            pnl = self.suivi.pnl(valeurs)
+            lignes = {}
+            for c in noy.COMPTES:
+                nav = float(eq.get(c) or 0)
+                if nav <= 0:
+                    continue
+                vals = {pp["symbol"]: float(pp.get("market_value") or 0) for pp in positions
+                        if pp.get("broker") == c and pp.get("symbol")}
+                lignes[c] = {l: {"symbole": noy.symbole(self.noyau_params, c, l),
+                                 "poids": vals.get(noy.symbole(self.noyau_params, c, l), 0.0) / nav,
+                                 "cible": w}
+                             for l, w in noy.cibles(self.noyau_params, self._regime_noyau).items()}
+            self.suivi.ecrire_etat({
+                "ts": now.isoformat(timespec="seconds"), "regime": self._regime_noyau,
+                "comptes": {c: {"valeur_nette": eq.get(c, 0.0), "cash": cash.get(c, 0.0)}
+                            for c in noy.COMPTES},
+                "valeurs": valeurs, "pnl": pnl, "noyau_lignes": lignes})
+            self._murir_journal(now)
+            mois = now.astimezone(PARIS).strftime("%Y-%m")
+            if not self.dry_run and self.suivi.noter_repere(mois, pnl):
+                precedent = mois_ecoule(now.astimezone(PARIS).date())
+                if precedent in self.suivi.reperes():
+                    self._envoyer_rapport(precedent, ecoule=True)
+        except Exception as e:
+            log.warning(f"  Suivi des poches : {e}")
+
+    def _murir_journal(self, now: datetime) -> None:
+        """Une fois par jour : rendement à 5 séances et excès des signaux mûrs."""
+        if self.journal is None or not self._once("murir-journal", now):
+            return
+        u = self.cfg.get("universes") or {}
+        groupes = {t: g for g in ("us_stocks", "cac40") for t in (u.get(g) or [])}
+        closes = {}
+        for t in groupes:
+            try:
+                df = self.pipeline.fetch_ohlcv(t, period=self.params.history_period)
+                if df is not None and not df.empty:
+                    closes[t] = df["close"]
+            except Exception:
+                continue
+        n = self.journal.murir(closes, groupes, horizon=self.params.forward_days)
+        if n:
+            log.info(f"  Journal des signaux : {n} ligne(s) arrivée(s) à maturité")
+
+    def _texte_rapport(self, mois: str, ecoule: bool) -> str:
+        etat = self.suivi.lire_etat() if self.suivi is not None else {}
+        if not etat:
+            return "Pas encore de données de poches (attendre la fin d'un cycle)."
+        j = JournalSignaux()                  # instance fraîche : lecture seule, fil Telegram
+        stats = [j.stats(m, seuil_cible=self.params.target_threshold) for m in ("xgb", "logit")]
+        return texte_rapport(etat, self.suivi.reperes(), stats, mois=mois, ecoule=ecoule)
+
+    def _envoyer_rapport(self, mois: str, ecoule: bool) -> None:
+        try:
+            self.alerts.notifier("📅 Rapport mensuel", self._texte_rapport(mois, ecoule),
+                                 categorie="RESUME", couleur="info", toujours=True)
+        except Exception as e:
+            log.warning(f"  Rapport mensuel non envoyé : {e}")
+
+    def _commande_rapport(self) -> str:
+        """/rapport (fil Telegram) : lecture des fichiers uniquement, aucun appel courtier."""
+        return self._texte_rapport(datetime.now(PARIS).strftime("%Y-%m"), ecoule=False)
+
+    def _preparer_contextes(self, universes: dict[str, list[str]]) -> None:
+        """Features relatives (si strategy.features.relatives) : indice de
+        référence et rang de chaque titre dans son univers, pour ce cycle."""
+        if not getattr(self.fe, "relatives", False):
+            self._contextes = None
+            return
+        u = self.cfg.get("universes") or {}
+        ctx = {}
+        for g in ("us_stocks", "cac40"):
+            tickers = list(u.get(g) or [])
+            if not tickers:
+                continue
+            closes = {}
+            for t in tickers:
+                try:
+                    df = self.pipeline.fetch_ohlcv(t, period=self.params.history_period)
+                    if df is not None and not df.empty:
+                        closes[t] = df["close"]
+                except Exception:
+                    continue
+            try:
+                ind = self.pipeline.fetch_ohlcv(indice_de_reference(tickers[0]),
+                                                period=self.params.history_period)["close"]
+            except Exception:
+                ind = None
+            for t in tickers:
+                ctx[t] = contexte_relatif(t, ind, closes, self.fe.rang_horizon)
+        self._contextes = ctx
 
     # ── Régime de marché & DCA passif ──────────────────────────────────────
 

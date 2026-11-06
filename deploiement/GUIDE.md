@@ -239,6 +239,30 @@ Reprise (uniquement depuis le serveur, volontairement) :
 ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose exec -T bot rm /data/STOP"
 ```
 
+**Noyau d'allocation** (depuis novembre 2026) — voir les ordres prévus sans rien
+envoyer (comptes réels, lecture seule) :
+
+```bash
+ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose exec -T bot python -m ml.noyau --plan"
+```
+
+Autoriser la désescalade (après la levée du blocus d'Ormuz ; le bot attend en
+plus 10 séances de Brent sous 85 $) :
+
+```bash
+ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose exec -T bot touch /data/desescalade_ok"
+```
+
+Rapport par poche à la demande : `/rapport` sur Telegram. Ré-entraîner tous les
+modèles (après un changement de features), puis relancer le bot :
+
+```bash
+ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose exec -T bot python -m ml.reentrainer"
+```
+```bash
+ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose restart bot"
+```
+
 **Tout arrêter** (les positions gardent leurs stops chez les courtiers) :
 
 ```bash

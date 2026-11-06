@@ -130,6 +130,131 @@ def kill_switch(drawdown: float, p: StrategyParams) -> bool:
     return drawdown <= -abs(p.max_drawdown_stop)
 
 
+# ── Satellite ML : deux modèles, poches, Kelly réel (novembre 2026) ───────────
+# Section strategy.sizing / strategy.poches de config.yaml. Sans ces sections,
+# mode « historique » : un seul modèle (XGBoost) et la taille d'origine de
+# RiskManager.size_position (Kelly 6 %/4 % codé en dur, plancher 1 %, plafond
+# 6 %) — c'est ce que rejoue rejeu_memoire/, qui doit rester reproductible.
+
+@dataclass(frozen=True)
+class Poche:
+    modele:        str           # "xgb" | "logit"
+    part:          float         # fraction du capital du COMPTE réservée au modèle
+    max_positions: int           # positions simultanées max du modèle, par compte
+    avg_win:       float         # gain moyen des trades gagnants (rejeu)
+    avg_loss:      float         # perte moyenne des trades perdants (valeur positive)
+
+
+@dataclass(frozen=True)
+class SizingParams:
+    mode:             str   = "historique"   # "historique" | "kelly_reel"
+    kelly_fraction:   float = 0.25           # quart de Kelly
+    plafond_position: float = 0.02           # 2 % du capital du compte par position
+    seuil_reduction:  float = 1.25           # position > 1,25 × plafond → ramenée au plafond
+    poches:           tuple = ()             # tuple[Poche, ...]
+
+    @property
+    def kelly_reel(self) -> bool:
+        return self.mode == "kelly_reel" and bool(self.poches)
+
+    @property
+    def modeles(self) -> list[str]:
+        return [q.modele for q in self.poches] if self.kelly_reel else ["xgb"]
+
+    def poche(self, modele: str) -> Optional[Poche]:
+        return next((q for q in self.poches if q.modele == modele), None)
+
+    @classmethod
+    def from_config(cls, cfg: Optional[dict]) -> "SizingParams":
+        s = (cfg or {}).get("strategy") or {}
+        sz = s.get("sizing") or {}
+        poches = []
+        for nom, q in (s.get("poches") or {}).items():
+            q = q or {}
+            poches.append(Poche(modele=str(nom), part=float(q.get("part", 0.04)),
+                                max_positions=int(q.get("max_positions", 2)),
+                                avg_win=float(q.get("avg_win", 0.06)),
+                                avg_loss=float(q.get("avg_loss", 0.04))))
+        return cls(mode=str(sz.get("mode", "historique")),
+                   kelly_fraction=float(sz.get("kelly_fraction", 0.25)),
+                   plafond_position=float(sz.get("plafond_position", 0.02)),
+                   seuil_reduction=float(sz.get("seuil_reduction", 1.25)),
+                   poches=tuple(poches))
+
+
+def load_sizing(config_path: Path | str = CONFIG_PATH) -> SizingParams:
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            return SizingParams.from_config(yaml.safe_load(f) or {})
+    except (OSError, yaml.YAMLError):
+        return SizingParams()
+
+
+def kelly_reel(prob: float, avg_win: float, avg_loss: float, fraction: float) -> float:
+    """Fraction de Kelly × `fraction`, gains/pertes réels du modèle. ≤ 0 → 0 (pas de trade)."""
+    if prob is None or prob != prob:
+        return 0.0
+    b = float(avg_win) / max(float(avg_loss), 1e-9)
+    f = (float(prob) * b - (1.0 - float(prob))) / b
+    return max(0.0, f) * float(fraction)
+
+
+def montant_entree_ml(*, capital: float, prob: float, modele: str, sz: SizingParams,
+                      rules: dict, investi_modele: float, positions_modele: int,
+                      ordre_min: float = 0.0) -> tuple[float, str]:
+    """Montant d'une entrée ML (mode kelly_reel) sur un compte : quart de Kelly
+    du capital (× régime), plafonné à plafond_position, puis borné par ce qui
+    reste dans la poche du modèle. Renvoie (montant, raison si 0)."""
+    q = sz.poche(modele)
+    if q is None:
+        return 0.0, f"pas de poche pour le modèle {modele}"
+    if positions_modele >= q.max_positions:
+        return 0.0, f"poche {modele} pleine ({positions_modele}/{q.max_positions} positions)"
+    k = kelly_reel(prob, q.avg_win, q.avg_loss, sz.kelly_fraction)
+    if k <= 0:
+        return 0.0, f"Kelly ≤ 0 à proba {prob:.0%}"
+    base = max(0.0, float(capital)) * float(rules.get("size_mult", 1.0))
+    cible = base * min(k, sz.plafond_position)
+    reste = q.part * max(0.0, float(capital)) - max(0.0, float(investi_modele))
+    montant = min(cible, reste)
+    if montant <= 0 or montant < ordre_min:
+        return 0.0, (f"poche {modele} pleine (reste {max(reste, 0):,.0f})" if reste < cible
+                     else f"montant {montant:,.0f} sous le minimum")
+    return montant, ""
+
+
+def arbitrer_signaux(candidats: list[dict]) -> list[dict]:
+    """Un même titre signalé par deux modèles → UNE seule position, attribuée au
+    modèle de plus forte proba (l'autre reste en repli si sa poche est pleine).
+    Renvoie un candidat par titre, `modeles` triés par proba décroissante, les
+    titres classés par proba décroissante (les meilleures places d'abord)."""
+    par_titre: dict[str, list[dict]] = {}
+    for c in candidats:
+        par_titre.setdefault(c["ticker"], []).append(c)
+    out = []
+    for t, cs in par_titre.items():
+        cs = sorted(cs, key=lambda c: (-float(c["prob"]), c["modele"]))
+        out.append({"ticker": t, "prob": float(cs[0]["prob"]),
+                    "modeles": [(c["modele"], float(c["prob"])) for c in cs], "candidats": cs})
+    return sorted(out, key=lambda d: (-d["prob"], d["ticker"]))
+
+
+def quantite_a_vendre(qty: float, prix: float, capital: float, sz: SizingParams) -> int:
+    """Réduction au plafond : une position ML de valeur > seuil_reduction ×
+    plafond est ramenée au plafond (parts entières, jamais au-dessus du plafond ;
+    une seule part reste si elle tient dans la tolérance). 0 = rien à vendre."""
+    if not sz.kelly_reel or prix <= 0 or capital <= 0:
+        return 0
+    qty = int(float(qty))
+    plafond = sz.plafond_position * float(capital)
+    if qty * prix <= sz.seuil_reduction * plafond:
+        return 0
+    garde = int(plafond // prix)
+    if garde == 0 and prix <= sz.seuil_reduction * plafond:
+        garde = 1
+    return max(0, qty - garde)
+
+
 # ── Sorties ───────────────────────────────────────────────────────────────────
 
 def _as_date(x) -> date:

@@ -99,18 +99,34 @@ class PositionsBook:
 
     def add(self, ticker: str, *, broker: str, qty: float, entry_price: float,
             stop: float, take: float, entry_date: str, order_id: str = "",
-            source: str = "ml") -> dict:
+            source: str = "ml", modele: str = "xgb") -> dict:
         self._ensure()
         entry = {
             "ticker": ticker, "broker": broker, "qty": float(qty),
+            "qty_commandee": float(qty),
             "entry_price": float(entry_price), "stop": float(stop),
             "take": float(take), "entry_date": str(entry_date)[:10],
-            "order_id": str(order_id), "source": source,
+            "order_id": str(order_id), "source": source, "modele": str(modele),
             "opened_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         self._data[ticker] = entry
         self.save()
         return entry
+
+    def maj(self, ticker: str, **champs) -> Optional[dict]:
+        """Met à jour des champs d'une entrée (quantité après réduction, modèle…)."""
+        self._ensure()
+        e = self._data.get(ticker)
+        if e is None:
+            return None
+        e.update(champs)
+        self.save()
+        return e
+
+    @staticmethod
+    def modele_de(entry: dict) -> str:
+        """Modèle propriétaire d'une position (« xgb » pour les entrées d'avant le champ)."""
+        return str(entry.get("modele") or "xgb")
 
     def remove(self, ticker: str) -> Optional[dict]:
         self._ensure()
@@ -150,6 +166,9 @@ class PositionsBook:
             elif bqty < float(e.get("qty", 0)):
                 e["qty"] = bqty            # clôture partielle chez le broker
                 changed = True
+            elif bqty > float(e.get("qty", 0)) and bqty <= float(e.get("qty_commandee") or 0):
+                e["qty"] = bqty            # reste d'un remplissage partiel arrivé après coup
+                changed = True
         if changed:
             self.save()
         return removed
@@ -170,6 +189,8 @@ class PositionsBook:
         buys: dict[str, dict] = {}
         for tr in trades if isinstance(trades, list) else []:
             if tr.get("dry_run") or str(tr.get("side", "")).lower() != "buy":
+                continue
+            if tr.get("reason") == "noyau":     # achat du noyau d'allocation, pas du ML
                 continue
             if str(tr.get("status", "")).lower() not in _LIVE_ENTRY_STATUSES:
                 continue

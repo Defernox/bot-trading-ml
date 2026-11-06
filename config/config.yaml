@@ -49,10 +49,34 @@ strategy:
                                 #   + stress_prob_bonus en régime stress)
   max_positions:        12      # positions ML simultanées max
   max_orders_per_cycle: 3       # anti-rafale (live : par cycle ; backtest : par jour)
-  min_cash_reserve:     0.10    # cash gardé, en fraction du capital du compte
+  min_cash_reserve:     0.0     # cash gardé hors poches ML, en fraction du capital du compte.
+                                #   0 depuis le 06/11/2026 : le noyau investit 92 % de chaque
+                                #   compte, les 8 % restants SONT la poche ML (avant : 0.10,
+                                #   défaut du code, qui bloquerait toute entrée ML)
   min_order_notional:   200     # ordre plus petit (en $) → non passé
   max_hold_days:        20      # sortie au bout de 20 jours calendaires
   max_drawdown_stop:    0.15    # coupe-circuit : aucune entrée si drawdown ≥ 15 %
+
+  # Satellite ML (revue de novembre 2026) : deux modèles, une poche chacun, PAR
+  # COMPTE. Sans ces sections → mode « historique » (XGBoost seul, Kelly 6 %/4 %
+  # codé en dur avec plancher : comportement rejoué par rejeu_memoire/).
+  sizing:
+    mode:             kelly_reel  # historique | kelly_reel
+    kelly_fraction:   0.25        # quart de Kelly
+    plafond_position: 0.02        # 2 % du capital du compte par position
+    seuil_reduction:  1.25        # position > 1,25 × plafond → ramenée au plafond au cycle suivant
+  poches:
+    # gain / perte moyens : trades du rejeu du mémoire (14/07 → 28/09/2026, période
+    # principale) — xgb 46 trades, logit 36 trades (rejeu_memoire/resultats/trades_*)
+    xgb:   {part: 0.04, max_positions: 2, avg_win: 0.103, avg_loss: 0.054}
+    logit: {part: 0.04, max_positions: 2, avg_win: 0.098, avg_loss: 0.059}
+
+  # Features de prix relatif (rendement du titre − indice sur 5/20/60 séances,
+  # rang dans son univers). Changer l'option impose un ré-entraînement : un
+  # modèle entraîné sur d'autres colonnes est ré-entraîné automatiquement.
+  features:
+    relatives:    false
+    rang_horizon: 20            # rang centile du rendement sur 20 séances, dans us_stocks ou cac40
 
 # ── Exploitation du bot (plomberie, pas la stratégie) ───────
 bot:
@@ -61,13 +85,10 @@ bot:
 # ── Univers de trading ──────────────────────────────────────
 universes:
 
-  # ETF passifs (poche DCA)
-  passive_etf:
-    - "SPY"     # S&P 500
-    - "QQQ"     # Nasdaq 100
-    - "IWDA.AS" # World MSCI (Euronext Amsterdam)
-    - "PANX.PA" # Nasdaq ETF (Paris)
-    - "GLD"     # Or
+  # ETF : plus tradés par le ML depuis le 06/11/2026 (SPY, QQQ, GLD, IWDA.AS,
+  # PANX.PA sont des lignes du noyau d'allocation, section noyau: plus bas).
+  # Le ML ne trade que les actions (us_stocks, cac40).
+  passive_etf: []
 
   # Actions US actives
   us_stocks:
@@ -115,8 +136,9 @@ regime:
                              # validé walk-forward) ; false = VIX seul
 
 # ── DCA poche passive (rééquilibrage automatique) ───────────
+# Remplacé par le noyau d'allocation le 06/11/2026 (code conservé dans ml_bot.py).
 dca:
-  enabled:          true
+  enabled:          false
   etfs:                     # répartition de la tranche (ETF Alpaca, somme ≈ 1)
     SPY: 0.45               #   S&P 500 (large cap US)
     QQQ: 0.30               #   Nasdaq 100 (tech/croissance)
@@ -138,6 +160,58 @@ macro_features:
   dxy:          {source: yahoo, symbol: "DX-Y.NYB"}      # indice dollar ICE
   spread_10y2y: {source: fred,  series: "T10Y2Y", lag_sessions: 1}
   fedfunds:     {source: fred,  series: "DFF",    lag_sessions: 2}   # quotidien (FEDFUNDS est mensuel)
+  # Régime macro du noyau (ml/regime_macro.py) — PAS des features du modèle
+  # (FeatureEngineer.MACRO_COLS est figé) : ajoutés le 06/11/2026
+  brent:        {source: yahoo, symbol: "BZ=F"}                   # Brent (future ICE, clôture)
+  taux_10a:     {source: fred,  series: "DGS10",  lag_sessions: 1}  # taux 10 ans US, en %
+
+# ════════════════════════════════════════════════════════════
+# NOYAU D'ALLOCATION (revue stratégique de novembre 2026) — ml/noyau.py
+# Cibles en % de la valeur nette de CHAQUE compte, identiques sur Alpaca et
+# IBKR ; les 8 % restants = poche ML (strategy.poches), en cash tant qu'elle
+# n'est pas investie. Prévisualisation : python -m ml.noyau --plan
+# ════════════════════════════════════════════════════════════
+noyau:
+  actif: true
+  cibles:
+    base:        {SPY: 0.30, QQQ: 0.05, IEF: 0.12, GLD: 0.10, DBC: 0.10, SGOV: 0.25}
+    escalade:    {SPY: 0.17, QQQ: 0.03, IEF: 0.12, GLD: 0.10, DBC: 0.10, SGOV: 0.40}
+    desescalade: {SPY: 0.35, QQQ: 0.05, IEF: 0.15, GLD: 0.10, DBC: 0.05, SGOV: 0.15, VT: 0.07}
+  # Instruments par compte. Alpaca : le symbole US lui-même. IBKR (résident
+  # européen) : les ETF américains sont refusés (PRIIPs, erreur 201 constatée le
+  # 06/11/2026) et le compte est en EUR → UCITS cotés en EUR, tous résolus par
+  # qualifyContracts le 06/11/2026 (revérifiés à chaque démarrage).
+  lignes:
+    ibkr:
+      SPY:  SXR8.DE    # iShares Core S&P 500 UCITS (Xetra)
+      QQQ:  PANX.PA    # Amundi Nasdaq-100 UCITS (Paris), ~77 € la part
+      IEF:  BTMA.AS    # iShares $ Treasury Bond 7-10yr UCITS, ligne EUR d'Amsterdam
+      GLD:  4GLD.DE    # Xetra-Gold
+      DBC:  SXRS.DE    # iShares Diversified Commodity Swap UCITS (indice Bloomberg Commodity)
+      SGOV: XEON.DE    # Xtrackers EUR Overnight Rate Swap : le monétaire d'un compte en EUR
+      VT:   IWDA.AS    # iShares Core MSCI World (désescalade)
+  devise_ibkr: EUR     # autre devise de base détectée → noyau IBKR désactivé + alerte
+  # Montée en charge : lundis 9, 16, 23 et 30 novembre, pendant la séance de chaque marché
+  tranches: ["2026-11-09", "2026-11-16", "2026-11-23", "2026-11-30"]
+  lignes_tranche_complete: [SGOV, DBC]   # entièrement à la tranche 1
+  lignes_defensives: [SGOV]              # achetées tout de suite en escalade, même pendant la montée
+  bande: 0.03          # rééquilibrage mensuel : seules les lignes à plus de ±3 points
+  ordre_min: 100       # pas d'ordre sous 100 $ / 100 €
+  frais_reserve: 0.005 # part du compte jamais engagée par le noyau (frais, arrondis)
+  # Migration unique : positions achetées par le ML qui deviennent des lignes du
+  # noyau (stop/objectif annulés, retirées du registre ML)
+  migration_vers_noyau: [GLD, PANX.PA]
+  # Régime macro (ml/regime_macro.py) : seuils
+  regime:
+    brent_escalade:      120     # $ : escalade si Brent > 120
+    vix_escalade:        28      # ou VIX ≥ 28
+    taux10_escalade:     5.25    # ou 10 ans US > 5,25 %
+    brent_sortie:        110     # sortie d'escalade : Brent < 110…
+    vix_sortie:          24      # … VIX < 24…
+    taux10_sortie:       5.0     # … et 10 ans < 5 %…
+    seances_sortie:      5       # … pendant 5 séances d'affilée
+    brent_desescalade:   85      # désescalade : Brent < 85 $ pendant…
+    seances_desescalade: 10      # … 10 séances ET fichier /data/desescalade_ok posé à la main
 
 # ── Données macro FRED (ancien chargeur fetch_macro — rejeu figé uniquement) ──
 fred_series:

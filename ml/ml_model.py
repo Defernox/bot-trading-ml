@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, precision_score, recall_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -156,11 +157,14 @@ class MLModel:
 
     def __init__(
         self,
-        model_type: str = "xgb",    # "rf" ou "xgb"
+        model_type: str = "xgb",    # "xgb", "logit" ou "rf"
         n_features:  int = 20,       # SelectKBest
         signal_threshold: float = 0.65,
     ):
-        self.model_type        = model_type if (model_type == "rf" or XGB_AVAILABLE) else "rf"
+        if model_type in ("rf", "logit"):
+            self.model_type = model_type
+        else:
+            self.model_type = "xgb" if XGB_AVAILABLE else "rf"
         self.n_features        = n_features
         self.signal_threshold  = signal_threshold
         self.pipeline:  Optional[Pipeline]  = None
@@ -170,7 +174,11 @@ class MLModel:
     # ── Construction du pipeline ───────────────────────────────────────────
 
     def _build_pipeline(self) -> Pipeline:
-        if self.model_type == "xgb" and XGB_AVAILABLE:
+        if self.model_type == "logit":
+            # Régression logistique du rejeu du mémoire (rejeu_memoire/signals.py) :
+            # même pipeline scaler + SelectKBest(20) que XGBoost, mêmes réglages.
+            estimator = LogisticRegression(max_iter=2000, C=1.0)
+        elif self.model_type == "xgb" and XGB_AVAILABLE:
             estimator = xgb.XGBClassifier(
                 n_estimators    = 300,
                 max_depth       = 4,
@@ -410,6 +418,8 @@ class MLModel:
         # Importances du modèle
         if hasattr(model, "feature_importances_"):
             importances = model.feature_importances_
+        elif hasattr(model, "coef_"):            # logit : |coefficient| (variables standardisées)
+            importances = np.abs(np.asarray(model.coef_)[0])
         else:
             return {}
 

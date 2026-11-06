@@ -355,6 +355,63 @@ class AlpacaBroker(BrokerBase):
         except Exception:
             return False
 
+    # ── Ordres simples et réduction (noyau, plafond ML) ──────────────────
+
+    def est_fractionnable(self, ticker: str) -> bool:
+        """Alpaca accepte-t-il des parts fractionnaires sur ce titre ? (mis en cache)"""
+        cache = self.__dict__.setdefault("_fractionnable", {})
+        if ticker not in cache:
+            try:
+                cache[ticker] = bool(self._get(f"/v2/assets/{ticker}").get("fractionable"))  # type: ignore[union-attr]
+            except Exception:
+                return False                     # doute → parts entières
+        return cache[ticker]
+
+    def passer_ordre_simple(self, ticker: str, sens: str, *, notionnel: Optional[float] = None,
+                            quantite: Optional[float] = None) -> dict:
+        """Ordre au marché sans stop ni objectif (noyau d'allocation), valable la
+        journée : en montant (parts fractionnaires) ou en quantité."""
+        payload = {"symbol": ticker, "side": sens, "type": "market", "time_in_force": "day",
+                   "client_order_id": _client_order_id(ticker, "noyau")}
+        if notionnel is not None:
+            payload["notional"] = str(round(float(notionnel), 2))
+        else:
+            payload["qty"] = str(quantite)
+        res = self._post("/v2/orders", payload)
+        log.info(f"[ALPACA] {sens.upper()} {ticker} "
+                 f"{('$' + payload['notional']) if 'notional' in payload else '×' + payload['qty']} "
+                 f"(noyau) | id={res.get('id', '?')}")
+        return res
+
+    def _attendre_annulation(self, ticker: str, delai_s: float = 10.0) -> bool:
+        fin = time.monotonic() + delai_s
+        while time.monotonic() < fin:
+            try:
+                if not self.get_open_orders(ticker):
+                    return True
+            except Exception:
+                pass
+            time.sleep(1)
+        return False
+
+    def reduire_position(self, ticker: str, qte_vendue: int, qte_gardee: int,
+                         stop: float, take: float) -> dict:
+        """Ramène une position ML à `qte_gardee` titres : annule le stop et
+        l'objectif (ils tiennent toute la quantité), vend le surplus au marché,
+        puis repose stop + objectif aux MÊMES prix sur la quantité restante."""
+        self._cancel_orders_for(ticker)
+        if not self._attendre_annulation(ticker):
+            raise RuntimeError(f"{ticker} : ordres stop/objectif toujours ouverts, réduction reportée")
+        vente = self._post("/v2/orders", {
+            "symbol": ticker, "side": "sell", "type": "market", "time_in_force": "day",
+            "qty": str(int(qte_vendue)), "client_order_id": _client_order_id(ticker, "reduc")})
+        protection = None
+        if qte_gardee >= 1:
+            protection = self.place_oco_exit(ticker, int(qte_gardee), stop, take)
+        log.info(f"[ALPACA] Réduction {ticker} : −{qte_vendue}, reste {qte_gardee} protégé")
+        return {"broker": "alpaca", "status": "submitted", "vente": vente.get("id"),
+                "protection": (protection or {}).get("id")}
+
 
 # ── IBKR Broker ───────────────────────────────────────────────────────────────
 
@@ -804,6 +861,75 @@ class IBKRBroker(BrokerBase):
         self.ib.reqGlobalCancel()
         log.info("[IBKR] Tous les ordres annulés")
 
+    # ── Noyau d'allocation : devise, contrats, ordres simples ────────────
+
+    def devise_base(self) -> Optional[str]:
+        """Devise de base du compte (celle de NetLiquidation), ex. « EUR »."""
+        self._ensure_connected()
+        for item in self.ib.accountSummary():
+            if item.tag == "NetLiquidation" and getattr(item, "currency", ""):
+                return str(item.currency)
+        return None
+
+    def verifier_contrats(self, tickers: list[str]) -> dict[str, Optional[str]]:
+        """qualifyContracts sur chaque ligne : {ticker: None si résolu, sinon raison}.
+        Les conId résolus fiabilisent ensuite la lecture des positions."""
+        self._ensure_connected()
+        out: dict[str, Optional[str]] = {}
+        for t in tickers:
+            c = self._resolve_contract(t)
+            try:
+                q = self.ib.qualifyContracts(c)
+                ok = bool(q) and bool(getattr(c, "conId", 0))
+            except Exception as e:
+                out[t] = f"erreur {type(e).__name__}"
+                continue
+            if ok:
+                self._conid_ticker[c.conId] = t
+                out[t] = None
+            else:
+                out[t] = "contrat non résolu"
+        return out
+
+    def passer_ordre_simple(self, ticker: str, sens: str, quantite: int) -> dict:
+        """Ordre au marché sans stop ni objectif (noyau d'allocation), parts entières."""
+        self._ensure_connected()
+        contract = self._resolve_contract(ticker)
+        qualified = self.ib.qualifyContracts(contract)
+        if not qualified or not getattr(contract, "conId", 0):
+            raise RuntimeError(f"Contrat IBKR non résolu pour {ticker}")
+        self._conid_ticker[contract.conId] = ticker
+        ordre = MarketOrder(sens.upper(), int(quantite))
+        ordre.tif = "DAY"
+        ordre.orderRef = _client_order_id(ticker, "noyau")
+        trade = self.ib.placeOrder(contract, ordre)
+        self.ib.sleep(1)
+        statut = _statut(trade)
+        if statut in _STATUTS_REJET:
+            log.error(f"[IBKR] {sens.upper()} {quantite}×{ticker} rejeté ({statut})")
+            return {"broker": "ibkr", "symbol": ticker, "status": "rejected",
+                    "error": f"ordre rejeté par IBKR ({statut})"}
+        log.info(f"[IBKR] {sens.upper()} {quantite}×{ticker} (noyau) | réf {ordre.orderRef}")
+        return {"broker": "ibkr", "symbol": ticker, "status": "submitted",
+                "order_id": ordre.orderId, "qty": int(quantite)}
+
+    def reduire_position(self, ticker: str, qte_vendue: int, qte_gardee: int,
+                         stop: float, take: float) -> dict:
+        """Ramène une position ML à `qte_gardee` titres : annule stop/objectif,
+        vend le surplus au marché, repose stop + objectif (mêmes prix) sur le reste."""
+        self._ensure_connected()
+        self._cancel_orders_for(ticker)
+        contract = self._resolve_contract(ticker)
+        self.ib.qualifyContracts(contract)
+        vente = MarketOrder("SELL", int(qte_vendue))
+        vente.orderRef = _client_order_id(ticker, "reduc")
+        self.ib.placeOrder(contract, vente)
+        self.ib.sleep(1)
+        if qte_gardee >= 1:
+            self.place_oco_exit(ticker, int(qte_gardee), stop, take)
+        log.info(f"[IBKR] Réduction {ticker} : −{qte_vendue}, reste {qte_gardee} protégé")
+        return {"broker": "ibkr", "status": "submitted"}
+
     @staticmethod
     def is_market_open(ticker: str = "", now_utc=None) -> bool:
         """
@@ -1052,6 +1178,51 @@ class ExecutionEngine:
         broker.place_oco_exit(ticker, qty, stop, take)
         self._reposes[ticker] = time.monotonic()
         return "placed"
+
+    def ordre_simple(self, ticker: str, sens: str, *, quantite: Optional[float] = None,
+                     notionnel: Optional[float] = None, dry_run: bool = False) -> dict:
+        """Ordre au marché du noyau d'allocation (sans stop). Alpaca : montant
+        (fractionnaire) ou quantité ; IBKR : quantité entière. Un ACHAT est refusé
+        tant que l'interrupteur d'arrêt est actif (comme toute entrée)."""
+        broker = self.route(ticker)
+        nom = "alpaca" if isinstance(broker, AlpacaBroker) else "ibkr"
+        if sens == "buy" and not dry_run:
+            from exploitation import interrupteur
+            arret = interrupteur.raison_arret()
+            if arret:
+                return {"broker": nom, "symbol": ticker, "status": "refuse_arret",
+                        "error": f"interrupteur d'arrêt actif ({arret})"}
+        if dry_run:
+            return {"broker": nom, "symbol": ticker, "status": "simulated",
+                    "qty": quantite, "notional": notionnel}
+        if nom == "alpaca":
+            res = broker.passer_ordre_simple(ticker, sens, notionnel=notionnel, quantite=quantite)
+        else:
+            res = broker.passer_ordre_simple(ticker, sens, int(quantite or 0))
+        res.setdefault("status", "submitted")
+        self._log_trade({"symbol": ticker, "side": sens, "qty": quantite, "notional": notionnel,
+                         "broker": nom, "reason": "noyau", "status": res.get("status"),
+                         "order_id": res.get("id", res.get("order_id")),
+                         "timestamp": datetime.now(timezone.utc).isoformat()})
+        return res
+
+    def reduire_position(self, entry: dict, qte_vendue: int, dry_run: bool = False) -> dict:
+        """Réduction d'une position ML au plafond (vente partielle + protection
+        reposée aux mêmes prix sur la quantité restante)."""
+        ticker = entry["ticker"]
+        garde = int(float(entry.get("qty") or 0)) - int(qte_vendue)
+        if dry_run:
+            log.info(f"[ENGINE] Réduction {ticker} −{qte_vendue} (reste {garde}) [DRY RUN]")
+            return {"symbol": ticker, "status": "simulated"}
+        broker = self.route(ticker)
+        res = broker.reduire_position(ticker, int(qte_vendue), garde,
+                                      float(entry.get("stop") or 0), float(entry.get("take") or 0))
+        self._reposes[ticker] = time.monotonic()
+        self._log_trade({"symbol": ticker, "side": "sell", "qty": int(qte_vendue),
+                         "broker": res.get("broker"), "reason": "reduction_plafond",
+                         "status": res.get("status"),
+                         "timestamp": datetime.now(timezone.utc).isoformat()})
+        return res
 
     def get_all_positions(self) -> list[dict]:
         """Consolide les positions de tous les brokers connectés."""
