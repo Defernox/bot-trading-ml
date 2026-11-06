@@ -267,7 +267,7 @@ class MLBot:
                 + f" | quart de Kelly plafonné à {sz.plafond_position:.0%} par position")
         if self.noyau_params.actif:
             log.info(f"Noyau d'allocation : régime {self._regime_noyau} | cibles "
-                     + ", ".join(f"{k} {v:.0%}" for k, v in noy.cibles(self.noyau_params, "base").items())
+                     + ", ".join(f"{k} {v:.0%}" for k, v in noy.cibles(self.noyau_params, self._regime_noyau).items())
                      + f" | tranches {', '.join(d.strftime('%d/%m') for d in self.noyau_params.tranches)}")
         self._log_empreinte_modeles()
 
