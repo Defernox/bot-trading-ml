@@ -236,7 +236,7 @@ ML 8 % jusqu'à nouvelle validation. Le DCA est désactivé (`dca.enabled: false
   Cibles en % de CHAQUE compte (`noyau.cibles`), tranches lundis 9/16/23/30 nov. (SGOV + DBC
   entiers à la tranche 1), puis rééquilibrage mensuel bande ±3 pts. Chaque ligne envoyée est
   notée aussitôt (jamais renvoyée après redémarrage). Jamais de vente hors univers (VT, ML, TTE.PA).
-  Réserve : poche ML non investie + 0,5 %. Achats limités par `LIMITE_POSITION_NOYAU_PCT` (26).
+  Réserve : poche ML non investie + 0,5 %. Achats limités par `LIMITE_POSITION_NOYAU_PCT` (41 depuis le 06/11 : SGOV à 40 % d'un coup en escalade).
   Prévisualisation sans ordre : `python -m ml.noyau --plan [--positions fichier.json --date …]`
   (clientId IBKR 97 = `IB_CLIENT_ID_PLAN`, le bot reste connecté).
 - **IBKR = résident européen, compte en EUR** : ETF US refusés (PRIIPs, erreur 201 constatée

@@ -449,13 +449,13 @@ def test_alpaca_ordre_simple_en_montant_fractionnaire():
 def test_limite_dediee_au_noyau():
     from exploitation.limites import GardeFous, Limites
     lim = Limites.depuis_env({})
-    assert lim.position_pct == 0.10 and lim.position_noyau_pct == 0.26
+    assert lim.position_pct == 0.10 and lim.position_noyau_pct == 0.41
     assert Limites.depuis_env({"LIMITE_POSITION_NOYAU_PCT": "30"}).position_noyau_pct == 0.30
     gf = GardeFous(lim, fichier=Path(__import__("tempfile").mkdtemp()) / "g.json")
     lundi = datetime(2026, 11, 9, 15, tzinfo=timezone.utc)
     assert gf.verifier_entree(lundi, 12_500, 50_000, 0) is not None          # ML : > 10 %
-    assert gf.verifier_entree(lundi, 12_500, 50_000, 0, noyau=True) is None  # noyau : ≤ 26 %
-    assert "LIMITE_POSITION_NOYAU_PCT" in gf.verifier_entree(lundi, 13_500, 50_000, 0, noyau=True)
+    assert gf.verifier_entree(lundi, 20_000, 50_000, 0, noyau=True) is None  # SGOV 40 % en escalade
+    assert "LIMITE_POSITION_NOYAU_PCT" in gf.verifier_entree(lundi, 21_000, 50_000, 0, noyau=True)
 
 
 # ── Prévisualisation ─────────────────────────────────────────────────────────
