@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 from abc import ABC, abstractmethod
@@ -456,6 +457,7 @@ class IBKRBroker(BrokerBase):
         self._connected = False
         self._tick_rules_cache: dict = {}   # marketRuleId → table d'incréments (ticks variables)
         self._conid_ticker: dict = {}       # conId → ticker (fiabilise la reconstruction)
+        self._ticker_conid: dict = {}       # ticker → conId (retrouver SES ordres après un redémarrage)
         self._fail_count = 0
         self._next_attempt = 0.0            # horloge : pas de nouvel essai avant
         self._bad_contracts: dict[str, str] = {}   # ticker → date (contrat introuvable)
@@ -794,24 +796,53 @@ class IBKRBroker(BrokerBase):
             "protection_incomplete": bool(rejets),
         }
 
+    def _conid_de(self, ticker: str) -> int:
+        """conId du contrat d'un ticker (mis en cache). Les ordres relus après un
+        redémarrage arrivent en « SMART » sans place principale : leur nom seul
+        ne redonne pas le suffixe (TTE ≠ TTE.PA). Incident du 06/11/2026 : stops
+        reposés en double à chaque démarrage, annulations sans effet."""
+        cid = self._ticker_conid.get(ticker)
+        if cid:
+            return cid
+        for c, t in self._conid_ticker.items():
+            if t == ticker and c:
+                self._ticker_conid[ticker] = c
+                return c
+        contract = self._resolve_contract(ticker)
+        try:
+            self.ib.qualifyContracts(contract)
+        except Exception as e:
+            log.warning(f"[IBKR] contrat de {ticker} non résolu ({type(e).__name__})")
+            return 0
+        cid = int(getattr(contract, "conId", 0) or 0)
+        if cid:
+            self._ticker_conid[ticker] = cid
+            self._conid_ticker[cid] = ticker
+        return cid
+
+    def _ordres_du_ticker(self, ticker: str) -> list:
+        """Ordres ouverts d'un ticker, reconnus par conId (nom en repli)."""
+        cid = self._conid_de(ticker)
+        return [t for t in self.ib.openTrades()
+                if (cid and getattr(t.contract, "conId", 0) == cid)
+                or self._contract_to_ticker(t.contract) == ticker]
+
     def get_open_orders(self, ticker: str) -> list[dict]:
         """Ordres ouverts (non remplis) d'un ticker."""
         self._ensure_connected()
         return [{"id": t.order.orderId, "symbol": ticker,
                  "side": t.order.action.lower(), "type": t.order.orderType,
                  "qty": t.order.totalQuantity, "status": t.orderStatus.status}
-                for t in self.ib.openTrades()
-                if self._contract_to_ticker(t.contract) == ticker]
+                for t in self._ordres_du_ticker(ticker)]
 
     def _cancel_orders_for(self, ticker: str) -> None:
         """Annule les ordres ouverts du ticker (jambes stop/objectif GTC) : sans
         ça, une jambe restée vivante après une clôture ouvrirait une position
         inverse en se déclenchant."""
         n = 0
-        for t in self.ib.openTrades():
-            if self._contract_to_ticker(t.contract) == ticker:
-                self.ib.cancelOrder(t.order)
-                n += 1
+        for t in self._ordres_du_ticker(ticker):
+            self.ib.cancelOrder(t.order)
+            n += 1
         if n:
             self.ib.sleep(1)
             log.info(f"[IBKR] {n} ordre(s) ouvert(s) annulé(s) sur {ticker}")
@@ -1163,13 +1194,22 @@ class ExecutionEngine:
         open_orders = broker.get_open_orders(ticker)
         exits = [o for o in open_orders if str(o.get("side", "")).lower() == "sell"]
         stops = [o for o in exits if _est_un_stop(o)]
-        if stops and _quantite_couverte(stops) >= qty:
+        couvert = _quantite_couverte(stops) if stops else 0.0
+        # plusieurs stops qui couvrent plus que la position = doublons (un stop
+        # unique plus large que le registre peut venir d'un registre en retard
+        # sur le courtier : on n'y touche pas)
+        trop = len(stops) > 1 and math.isfinite(couvert) and couvert > qty
+        if stops and couvert >= qty and not trop:
             return "ok"
+        if trop:
+            # plus de stops que de titres : un déclenchement vendrait à découvert
+            log.warning(f"[ENGINE] {ticker} : stops sur {couvert:g} titres pour {qty} détenus — "
+                        f"protection remise à une seule paire")
         if dry_run:
             log.info(f"[ENGINE] {ticker} sans stop complet — stop/objectif à reposer [DRY RUN]")
             return "dry_run"
         derniere = self._reposes.get(ticker)
-        if derniere is not None and time.monotonic() - derniere < self.REPOSE_RECENTE_S:
+        if not trop and derniere is not None and time.monotonic() - derniere < self.REPOSE_RECENTE_S:
             return "invisible"
         if exits:
             # objectif seul ou stop partiel : on repart d'une protection complète
