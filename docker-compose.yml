@@ -37,9 +37,12 @@ services:
     cpus: 1.0
     # L'image donne un sudo sans mot de passe à son utilisateur : interdit ici
     security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./deploiement/ib_sante.sh:/home/ibgateway/ib_sante.sh:ro
     healthcheck:
-      # Le port API paper (interne au conteneur) répond = passerelle connectée
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/4002' || exit 1"]
+      # Le port API paper (interne au conteneur) répond = passerelle connectée ;
+      # fermé plus de 30 min = connexion bloquée → passerelle relancée (ib_sante.sh)
+      test: ["CMD", "bash", "/home/ibgateway/ib_sante.sh"]
       interval: 60s
       timeout: 10s
       start_period: 180s

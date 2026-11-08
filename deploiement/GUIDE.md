@@ -274,7 +274,7 @@ ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose stop"
 | Symptôme | Piste |
 |---|---|
 | Le script dit « … manquant dans .env » | La ligne est vide dans `/opt/trading/.env` : la remplir (étape 4). |
-| Passerelle `unhealthy` | `ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose logs --tail 60 ib-gateway"` ; pour voir son écran : `docker-compose.vnc.yml` (mode d'emploi en tête du fichier). |
+| Passerelle `unhealthy` | Elle se relance seule si son API reste fermée plus de 30 min (`deploiement/ib_sante.sh`, incident du dimanche 08/11). Sinon : `ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose logs --tail 60 ib-gateway"`, et relance à la main `ssh ubuntu@dreamjob "cd /opt/trading && sudo docker compose restart ib-gateway"` ; pour voir son écran : `docker-compose.vnc.yml` (mode d'emploi en tête du fichier). |
 | Telegram « Compte IBKR réel refusé » | `TWS_USERID` est l'identifiant réel : mettre l'identifiant **paper**. |
 | Ordres européens refusés (données de marché) | Vérifier l'étape 1.3 ; on en reparle avant de changer quoi que ce soit. |
 | Construction de l'image en échec | Colle-moi la fin de la sortie du script. |
