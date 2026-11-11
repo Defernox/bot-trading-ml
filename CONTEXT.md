@@ -227,6 +227,26 @@ data/  alerts.db · ml_signals.json · portfolio_snapshots.json · whale_holding
 tests/  (252 tests)
 ```
 
+## Sentinelle : actualités, chocs de prix, résultats (12/11/2026, branche `sentinelle`, NON déployée)
+- `ml/sentinelle.py` (règles pures : lexique → gravité 0-3, choc en σ du titre, `decider`,
+  journal + bilan) · `exploitation/actualites.py` (fil Alpaca `v1beta1/news`, mêmes clés que
+  les ordres, valeurs US seulement ; calendrier de résultats Yahoo) · `exploitation/veille.py`
+  (`Veilleur.tour()` dans la boucle rapide toutes les 60 s, `veto()` avant chaque entrée ML,
+  textes Telegram). Section `sentinelle:` de config.yaml. État : `data/sentinelle.json`.
+- **Mode `observation` par défaut** : ne vend jamais, journalise ce qu'une vente aurait évité à
+  5 séances (`/sentinelle`). `actif` = vend sur actualité GRAVE (3/3) confirmée par ≥ 1,5 σ de
+  baisse. `auto` = vend une règle quand son bilan a ≥ 20 cas et une moyenne positive.
+- **Pourquoi pas de vente sur simple choc de prix** : étude 2015→10/2026 sur les 21 titres du
+  bot (1 034 chocs à −3 σ en séance) — vendre au seuil fait perdre 0,0 à 0,7 % en moyenne selon
+  l'horizon, le cours est plus haut 5 séances après dans 56 % des cas. Ne pas « durcir » ce
+  réglage sans un bilan qui le justifie.
+- Toujours actifs quel que soit le mode : pas d'entrée 48 h sur un titre touché, pas d'entrée du
+  tout 20 h après un choc de SPY (−2,5 σ), pas d'entrée à ≤ 2 séances des résultats.
+- Ne touche QUE le satellite ML (registre) ; le noyau garde son régime macro.
+- Jamais vérifié avec de vraies clés (celles du PC sont périmées) → sur le serveur :
+  `docker compose exec -T bot python -m exploitation.actualites NVDA MSFT`.
+- Telegram : `/positions`, `/risque`, `/actus`, `/sentinelle` en plus de `/etat /rapport /stop`.
+
 ## Noyau diversifié + satellite ML (revue stratégique du 06/11/2026) — LIRE EN PREMIER
 Revue PDF (Downloads, « Revue stratégique du bot de trading, novembre 2026 ») : le ML a un
 signal faible (AUC 0,576 au rejeu) sans avantage démontré → noyau diversifié 92 % + satellite

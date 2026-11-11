@@ -54,7 +54,10 @@ from exploitation import (                             # noqa: E402
 )
 from exploitation.limites import GardeFous, Limites     # noqa: E402
 from exploitation.telegram import EcouteCommandes, Telegram  # noqa: E402
+from exploitation import veille                        # noqa: E402
+from exploitation.actualites import ActualitesAlpaca   # noqa: E402
 from ml import noyau as noy                            # noqa: E402
+from ml import sentinelle as sen                       # noqa: E402
 from ml import regime_macro                            # noqa: E402
 from ml import strategy as strat                       # noqa: E402
 from ml.alert_system       import MLAlertSystem        # noqa: E402
@@ -179,8 +182,10 @@ class MLBot:
     _noyau_ibkr: Optional[dict] = None       # {"ok", "exclues", "raison"} : contrôle IBKR fait
     _contextes: Optional[dict] = None        # ticker → ContexteRelatif (features relatives)
     _dernier_regime_macro: Optional[dict] = None
+    # Sentinelle (actualités, chocs de prix, résultats) — None = absente (tests sans __init__)
+    veilleur: Optional[veille.Veilleur] = None
 
-    TRADE_IBKR:           bool  = True  # ✅ exécution IBKR (actions EU) validée en live
+    TRADE_IBKR:          bool  = True  # ✅ exécution IBKR (actions EU) validée en live
                                          # (tick Euronext arrondi + routage SMART → ordres remplis).
     TRADE_FOREX:          bool  = False # ⚠️ forex : IBKR rejette (err 201 — synchro permission
                                          # paper en attente). Peut être activé SANS redémarrer via
@@ -246,6 +251,11 @@ class MLBot:
         self._regime_noyau = self.etat_noyau.regime if self.etat_noyau else "base"
         self.journal = JournalSignaux()
         self.suivi = SuiviPoches()
+
+        # Sentinelle : réaction aux actualités et aux chocs de prix (ml/sentinelle.py)
+        p_sen = sen.ParamsSentinelle.from_config(self.cfg)
+        if p_sen.actif:
+            self.veilleur = veille.Veilleur(self, p_sen, source=ActualitesAlpaca.depuis_env())
 
     # ── Démarrage ─────────────────────────────────────────────────────────
 
@@ -352,6 +362,9 @@ class MLBot:
             self.iteration += 1
             self._run_cycle(universes)
             battement.battre(f"cycle {self.iteration} terminé")
+        if self.veilleur is not None:
+            self._alpaca_open_cache = None       # horloge du marché relue à chaque relève
+            self.veilleur.tour(now)
         self._entrainement_nocturne(universes, now)
         self._resume_quotidien(now)
         self._rappel_dimanche(now)
@@ -572,10 +585,17 @@ class MLBot:
             "/etat": lambda: "📋 État du bot\n" + self._texte_etat(),
             "/stop": self._commande_stop,
             "/rapport": self._commande_rapport,
+            "/positions": lambda: veille.texte_positions(self, self.veilleur),
+            "/risque": lambda: veille.texte_risque(self, self.veilleur),
+            "/actus": lambda: (self.veilleur.texte_actus() if self.veilleur is not None
+                               else "Sentinelle inactive."),
+            "/sentinelle": lambda: (self.veilleur.texte_sentinelle() if self.veilleur is not None
+                                    else "Sentinelle inactive (sentinelle.actif: false)."),
             "/aide": self._commande_aide,
         })
         self._ecoute.demarrer()
-        log.info("Telegram : commandes /etat, /stop, /rapport et /aide actives")
+        log.info("Telegram : commandes /etat, /positions, /risque, /actus, /sentinelle, "
+                 "/rapport, /stop et /aide actives")
 
     def _commande_stop(self) -> str:
         interrupteur.activer("commande Telegram /stop")
@@ -586,6 +606,10 @@ class MLBot:
     @staticmethod
     def _commande_aide() -> str:
         return ("/etat — état du bot (P&L du jour, positions, IBKR)\n"
+                "/positions — chaque position : P&L, distance au stop, âge, résultats à venir\n"
+                "/risque — régimes, exposition, drawdown, limites\n"
+                "/actus — derniers événements relevés par la sentinelle\n"
+                "/sentinelle — mode, entrées suspendues, bilan des alertes\n"
                 "/rapport — rapport par poche (noyau, xgb, logit) du mois en cours\n"
                 "/stop — plus aucune nouvelle entrée (les positions restent protégées)\n"
                 "La reprise se fait sur le serveur, volontairement : un téléphone perdu ne "
@@ -948,6 +972,14 @@ class MLBot:
 
         for groupe in strat.arbitrer_signaux(candidats):
             if groupe["ticker"] in existing:
+                continue
+            # Sentinelle : titre sous surveillance, choc de marché, résultats imminents
+            motif = (self.veilleur.veto(groupe["ticker"], datetime.now(timezone.utc))
+                     if self.veilleur is not None else None)
+            if motif:
+                log.info(f"    [{groupe['ticker']}] signal non exécuté — {motif}")
+                for c in groupe["candidats"]:
+                    self._noter_signal(c, False, f"sentinelle : {motif}")
                 continue
             try:
                 signal = self._executer_groupe(groupe, risk_state)

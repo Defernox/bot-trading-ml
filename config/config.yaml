@@ -213,6 +213,33 @@ noyau:
     brent_desescalade:   85      # désescalade : Brent < 85 $ pendant…
     seances_desescalade: 10      # … 10 séances ET fichier /data/desescalade_ok posé à la main
 
+# ════════════════════════════════════════════════════════════
+# SENTINELLE (novembre 2026) — ml/sentinelle.py + exploitation/veille.py
+# Réaction, à la minute, aux actualités (fil Alpaca, mêmes clés que les ordres),
+# aux chocs de prix et aux publications de résultats. Ne concerne que le
+# satellite ML ; le noyau garde son régime macro. Bilan : /sentinelle sur Telegram.
+# ════════════════════════════════════════════════════════════
+sentinelle:
+  actif: true
+  mode: observation          # observation : ne vend jamais, mesure ce qu'une vente aurait donné
+                             # actif       : vend sur actualité grave confirmée par la baisse
+                             # auto        : vend une règle quand son bilan le justifie
+  intervalle_s: 60           # relève des actualités et des cours
+  choc_sigma: 3.0            # choc de prix d'un titre, en σ quotidiens du titre (60 séances) :
+                             #   le seuil suit de lui-même la volatilité de chaque valeur
+  choc_marche_sigma: 2.5     # même mesure sur l'indice → plus aucune entrée ML
+  indice_marche: SPY
+  confirmation_sigma: 1.5    # baisse exigée pour qu'une actualité grave fasse vendre
+  gravite_vigilance: 2       # gravité (0-3) à partir de laquelle un titre est mis sous surveillance
+  gravite_coupe: 3           # gravité à partir de laquelle une vente est envisagée
+  quarantaine_h: 48          # durée sans entrée sur un titre après un événement
+  quarantaine_marche_h: 20   # durée sans entrée du tout après un choc de l'indice
+  blocage_resultats_seances: 2   # pas d'entrée si résultats dans ≤ 2 séances (0 = désactivé)
+  age_max_actu_min: 90       # actualité plus vieille : ignorée (plus « à chaud »)
+  max_symboles_par_actu: 5   # article citant plus de valeurs = revue de marché, ignorée
+  horizon_bilan_seances: 5   # bilan : cours de l'alerte vs clôture 5 séances plus tard
+  auto_min_evenements: 20    # mode auto : cas mûris exigés avant de laisser vendre une règle
+
 # ── Données macro FRED (ancien chargeur fetch_macro — rejeu figé uniquement) ──
 fred_series:
   DGS10:    "Taux 10 ans US"
