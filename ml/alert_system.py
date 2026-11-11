@@ -27,6 +27,8 @@ from typing import Optional
 import http_client
 import requests
 
+from exploitation.messages import Fiche, a_la_francaise, devise_de, montant, nombre, pct, quantite
+
 log = logging.getLogger("alert_system")
 
 from exploitation import chemins as _chemins  # noqa: E402
@@ -149,13 +151,29 @@ def _embed_en_texte(embed: dict) -> str:
     return "\n".join(lignes).strip()
 
 
+def _fiche_generique(embed: dict):
+    """Embed sans fiche dédiée → même mise en page (titre, texte, libellés en gras)."""
+    corps = [_sans_markdown(embed.get("description")).strip()]
+    for f in embed.get("fields") or []:
+        nom, val = _sans_markdown(f.get("name")).strip(), _sans_markdown(f.get("value")).strip()
+        corps.append(f"{nom} :\n{val}" if "\n" in val else f"{nom} : {val}")
+    return Fiche.depuis_texte(_sans_markdown(embed.get("title")).strip(),
+                              "\n".join(c for c in corps if c))
+
+
 def _pousser(embed: dict) -> bool:
-    """Envoie l'alerte sur Telegram (ou Discord à défaut)."""
+    """Envoie l'alerte sur Telegram (ou Discord à défaut). Sur Telegram, c'est
+    la FICHE de l'alerte (embed["fiche"], exploitation/messages.py) qui part :
+    l'embed ne sert plus qu'au repli Discord et au tableau de bord."""
+    embed = dict(embed)
+    fiche = embed.pop("fiche", None)
     if _simulation and "SIMULATION" not in str(embed.get("title", "")):
-        embed = dict(embed, title=_PREFIXE_SIMULATION + str(embed.get("title", "")))
+        embed["title"] = _PREFIXE_SIMULATION + str(embed.get("title", ""))
+        if fiche is not None:
+            fiche.titre = _PREFIXE_SIMULATION + fiche.titre
     tg = _telegram()
     if tg is not None:
-        return tg.envoyer(_embed_en_texte(embed))
+        return tg.envoyer_fiche(fiche if fiche is not None else _fiche_generique(embed))
     return _send_embed(embed)
 
 
@@ -253,7 +271,8 @@ class MLAlertSystem:
         ou si `toujours` (résumé quotidien, rappels)."""
         embed = {"title": titre, "description": message,
                  "color": _COLOR.get(couleur, _COLOR["warning"]),
-                 "footer": {"text": f"ML Bot • {_now_str()}"}}
+                 "footer": {"text": f"ML Bot • {_now_str()}"},
+                 "fiche": Fiche.depuis_texte(titre, message)}
         log.info(f"[ALERT] {titre} — {message[:160]}")
         if toujours:
             _persist_db(categorie, "", titre, message, embed["color"])
@@ -376,6 +395,27 @@ class MLAlertSystem:
             "fields":      fields,
             "footer":      {"text": f"ML Bot • {_now_str()} • Pas un conseil financier"},
         }
+        dev = devise_de(ticker)
+        courtier = "IBKR" if str(broker).lower() == "ibkr" else str(broker).capitalize()
+        total = notional or float(qty or 0) * float(entry or 0)
+        fiche = Fiche(
+            titre=f"{emoji} {'Achat' if side == 'buy' else 'Vente'} · {ticker}",
+            phrase=(f"{quantite(qty)} à {montant(entry, dev)} sur {courtier}"
+                    + (f", soit {montant(total, dev, 0)}" if total else "") + "."))
+        if sl:
+            fiche.ligne("Stop", f"{montant(sl, dev)} ({pct(sl_pct)})")
+        if tp:
+            fiche.ligne("Objectif", f"{montant(tp, dev)} ({pct(tp_pct)})")
+        if result.get("prob"):
+            fiche.ligne("Probabilité", pct(result["prob"], 0, signe=False)
+                        + (f" · modèle {result['model']}" if result.get("model") else ""))
+        notes = []
+        if sl and tp:
+            notes.append("Revente automatique chez le courtier si l'un des deux cours est touché.")
+        if dry_run:
+            notes.append("Simulation : aucun ordre envoyé.")
+        fiche.note = " ".join(notes)
+        embed["fiche"] = fiche
         log.info(f"[ALERT] {libelle} {side} {ticker} @ {entry:.2f}")
         return _route("ORDRE", embed, ticker=ticker,
                       message=f"{side.upper()} {qty}×{ticker} @ ${entry:,.2f}",
@@ -421,6 +461,17 @@ class MLAlertSystem:
             ],
             "footer": {"text": f"ML Bot • {_now_str()} • Pas un conseil financier"},
         }
+        dev = devise_de(ticker)
+        titre_tg = {"take_profit": "Objectif atteint",
+                    "time": "Sortie à l'échéance"}.get(stop_type, "Stop touché")
+        cause = {"take_profit": "L'objectif de gain a été atteint.",
+                 "time": "Durée de détention maximale atteinte."}.get(stop_type, "Le stop a limité la perte.")
+        embed["fiche"] = (Fiche(titre=f"{emoji} {titre_tg} · {ticker}",
+                                phrase=f"Position vendue avec {'un gain' if gain else 'une perte'} "
+                                       f"de {pct(abs(pnl_pct), 2, signe=False)}.",
+                                note=cause)
+                          .ligne("Entrée", montant(entry, dev))
+                          .ligne("Sortie", montant(exit_price, dev)))
         log.info(f"[ALERT] {label} {ticker} | P&L={pnl_str}")
         return _route("STOP", embed, ticker=ticker,
                       message=f"{label} {ticker} P&L {pnl_str}",
@@ -486,6 +537,13 @@ class MLAlertSystem:
         embed["description"] += (f"\n👉 En clair : le portefeuille a reculé de "
                                  f"{abs(current_dd):.0%} depuis son plus haut — le bot se met "
                                  f"en prudence (plus de nouvelles entrées).")
+        embed["fiche"] = (Fiche(titre="🚨 Portefeuille en net recul",
+                                phrase=f"Le portefeuille a perdu {pct(abs(current_dd), signe=False)} "
+                                       f"depuis son plus haut.",
+                                note="Le bot n'ouvre plus de nouvelle position. Les positions "
+                                     "ouvertes gardent leurs stops.")
+                          .ligne("Seuil du coupe-circuit", pct(abs(threshold_dd), 0, signe=False))
+                          .ligne("Valeur actuelle", montant(portfolio_value, "$", 0)))
         log.critical(f"[ALERT] Drawdown critique : {current_dd:.1%}")
         # SYSTEME → temps réel (rare et important pour le capital)
         return _route("SYSTEME", embed, message=f"Drawdown {current_dd:.1%}",
@@ -560,6 +618,17 @@ class MLAlertSystem:
             "fields":      fields,
             "footer":      {"text": f"ML Bot • {_now_str()}"},
         }
+        fiche = (Fiche(titre=f"{day_emoji} Rapport du {datetime.now().strftime('%d/%m/%Y')}",
+                       phrase=f"Portefeuille : {montant(val, '$', 0)} ({pct(day_ret, 2)} aujourd'hui).")
+                 .ligne("Depuis le début", pct(tot_ret / 100, 2))
+                 .ligne("Plus forte baisse", pct(dd))
+                 .ligne("Sharpe 30 jours", nombre(sharpe, 2)))
+        for name, data in (allocation or {}).items():
+            fiche.puces.append(f"{name} : {pct(data.get('current_weight', 0), signe=False)} "
+                               f"(cible {pct(data.get('target_weight', 0), 0, signe=False)})")
+        for pos in (top_movers or [])[:5]:
+            fiche.puces.append(f"{pos.get('ticker', '?')} : {pct(pos.get('pnl_pct', 0), 2)}")
+        embed["fiche"] = fiche
         log.info(f"[ALERT] Rapport quotidien envoyé | J={day_ret:+.2%} | total={tot_ret:+.2f}%")
         return _pousser(embed)
 
@@ -586,6 +655,11 @@ class MLAlertSystem:
             "color":       _COLOR["critical"],
             "footer":      {"text": f"ML Bot • {_now_str()}"},
         }
+        embed["fiche"] = (Fiche(titre="⚠️ Erreur du bot", phrase=str(error)[:300],
+                                note="Le bot continue ; les stops restent chez le courtier. "
+                                     "La même erreur n'est signalée qu'une fois par heure.")
+                          .ligne("Partie concernée", module)
+                          .ligne("Contexte", context))
         log.error(f"[ALERT] Erreur système dans {module}: {error}")
         # Persisté toujours ; poussé en temps réel sauf si déjà signalé < 1h
         return _route("SYSTEME", embed, message=f"{module}: {error[:120]}",
@@ -606,6 +680,10 @@ class MLAlertSystem:
             "color":       _COLOR["info"],
             "footer":      {"text": f"ML Bot • {_now_str()}"},
         }
+        fiche = Fiche(titre="🚀 Bot démarré", phrase="Le bot surveille les marchés.")
+        for k, v in (config_summary or {}).items():
+            fiche.ligne(k, a_la_francaise(str(v)) if v else v)
+        embed["fiche"] = fiche
         return _pousser(embed)
 
     def bot_stopped(self, reason: str = "Arrêt normal") -> bool:
@@ -615,6 +693,9 @@ class MLAlertSystem:
             "description": f"Raison : {reason}",
             "color":       _COLOR["neutral"],
             "footer":      {"text": f"ML Bot • {_now_str()}"},
+            "fiche":       Fiche(titre="🛑 Bot arrêté", phrase=f"{str(reason).rstrip('.')}.",
+                                 note="Les positions ouvertes restent protégées par leurs stops "
+                                      "chez le courtier."),
         }
         return _pousser(embed)
 

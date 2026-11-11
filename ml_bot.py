@@ -282,21 +282,20 @@ class MLBot:
         self._log_empreinte_modeles()
 
         e = empreinte.empreinte_modeles(MODELS_DIR)
+        auj = datetime.now(PARIS).date()
+        a_venir = [d for d in self.noyau_params.tranches if d >= auj]
         self.alerts.bot_started({
-            "Mode": "SIMULATION (aucun ordre envoyé)" if self.dry_run else "PAPER (ordres sur les comptes paper)",
-            "Décisions": f"toutes les {self.SCAN_INTERVAL_SEC // 60} min et à l'ouverture des marchés",
-            "Seuil d'entrée": f"probabilité ≥ {p.min_probability:.0%}",
-            "Limites": self.garde_fous.limites.resume() if self.garde_fous else "—",
-            "Noyau": (f"régime {self._regime_noyau}, tranches "
-                      + ", ".join(d.strftime("%d/%m") for d in self.noyau_params.tranches)
+            "Mode": "simulation, aucun ordre envoyé" if self.dry_run else "paper (comptes d'entraînement)",
+            "Noyau": ((f"régime {self._regime_noyau}, "
+                       + (f"prochaine tranche le {a_venir[0]:%d/%m}" if a_venir else "montée en charge terminée"))
                       if self.noyau_params.actif else "inactif"),
-            "Satellite ML": (", ".join(f"{q.modele} {q.part:.0%}" for q in self.sizing.poches)
-                             + f", plafond {self.sizing.plafond_position:.0%} par position"
-                             if self.sizing.kelly_reel else "XGBoost seul (historique)"),
-            "Version": _version(),
-            "Modèles": (f"{e['n']} (empreinte {e['empreinte']})" if e["n"]
-                        else "aucun — entraînement au premier cycle"),
-        })
+            "Satellite ML": ((f"{sum(q.part for q in self.sizing.poches):.0%} du compte, "
+                              if self.sizing.kelly_reel else "")
+                             + f"entrée si probabilité ≥ {p.min_probability:.0%}"),
+            "Sentinelle": (f"mode {self.veilleur.p.mode}" if self.veilleur is not None else "inactive"),
+            "Modèles": (f"{e['n']} entraînés" if e["n"] else "aucun, entraînement au premier cycle"),
+            "Version": _version().split(" — ")[0],
+        })   # le détail (limites, régimes, positions) se demande par /risque et /positions
         self._demarrer_commandes()
 
         self._running = True
@@ -484,7 +483,7 @@ class MLBot:
         if gf is not None:
             ref = dict(gf.etat.get("reference") or {})
             comptes, base, pnl = [], 0.0, 0.0
-            for b, nom, devise in (("alpaca", "Alpaca", " $"), ("ibkr", "IBKR", "")):
+            for b, nom, devise in (("alpaca", "Alpaca", " $"), ("ibkr", "IBKR", " €")):
                 v = float(eq.get(b) or 0)
                 if b in lus and b in ref and v > 0 and ref[b] > 0:
                     base += ref[b]
@@ -504,7 +503,8 @@ class MLBot:
         if self.TRADE_IBKR:
             ib = getattr(self.engine, "_ibkr", None)
             if ib is not None and ib.is_connected():
-                lignes.append(f"IBKR : connecté ({ib.reconnexions} reconnexion(s) depuis le démarrage)")
+                lignes.append("IBKR : connecté" + (f" ({ib.reconnexions} reconnexion(s) depuis le "
+                                                    f"démarrage)" if ib.reconnexions else ""))
             elif ib is not None and ib.coupure_s():
                 lignes.append(f"IBKR : injoignable depuis {_duree(ib.coupure_s())}")
             else:
@@ -833,7 +833,8 @@ class MLBot:
         dca = set(_dca_etf_weights(self.cfg.get("dca") or {}))
         dca |= noy.univers_global(self.noyau_params)        # lignes du noyau : sans stop
         livre = dict(self.book.items())
-        inconnues = [f"{pp.get('symbol')} ×{float(pp.get('qty') or 0):g} ({pp.get('broker')})"
+        inconnues = [f"{pp.get('symbol')} ×{float(pp.get('qty') or 0):g} "
+                     f"({'IBKR' if pp.get('broker') == 'ibkr' else 'Alpaca'})"
                      for pp in positions
                      if pp.get("broker") in a_faire and pp.get("symbol")
                      and pp["symbol"] not in livre and pp["symbol"] not in dca]
@@ -854,9 +855,11 @@ class MLBot:
         if inconnues:
             log.warning(f"  Position(s) inconnue(s) du bot : {', '.join(inconnues)} — "
                         f"non gérées, jamais liquidées automatiquement")
-            self._system_alert("⚠️ Position(s) inconnue(s) du bot",
-                               f"{', '.join(inconnues)}. Non gérées par le bot (ni stop ni "
-                               f"sortie), jamais liquidées automatiquement.")
+            self._system_alert(
+                "⚠️ Positions que le bot ne connaît pas",
+                "Présentes sur le compte, mais pas ouvertes par le bot :\n"
+                + "\n".join(f"• {i}" for i in inconnues)
+                + "\nLe bot n'y touche pas : ni stop, ni vente automatique.")
         faits |= a_faire
         log.info(f"  Réconciliation {'+'.join(sorted(a_faire))} : {verifiees} position(s) du bot "
                  f"vérifiée(s), {reposees} stop(s) reposé(s), {len(inconnues)} inconnue(s)")
