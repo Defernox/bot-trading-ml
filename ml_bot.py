@@ -639,6 +639,9 @@ class MLBot:
         self._stale_this_cycle = []
 
         try:
+            # 0. Noms des lignes IBKR du noyau, AVANT la première lecture des positions
+            self._preparer_noms_ibkr()
+
             # 1. Comptes + positions des deux brokers
             account, positions = self._get_account_state()
             if account is None:
@@ -1855,6 +1858,22 @@ class MLBot:
             return {"ok": False, "exclues": set(), "raison": str(e)}
         self._noyau_ibkr = res
         return res
+
+    def _preparer_noms_ibkr(self) -> None:
+        """IBKR rend ses positions sans place de cotation : SXR8.DE revient « SXR8 »,
+        SXRS.DE « SXRS.PA ». Le bon nom vient des contrats résolus par
+        _controle_ibkr_noyau, qui ne tournait qu'APRÈS la lecture des positions :
+        au premier cycle suivant un démarrage, les lignes du noyau étaient donc
+        « inconnues » (fausse alerte du 12/11/2026) et, un jour de tranche, comptées
+        pour zéro — donc rachetées. On résout les contrats avant de lire."""
+        if not self.noyau_params.actif or not self.TRADE_IBKR or self._noyau_ibkr is not None:
+            return
+        ib = getattr(self.engine, "_ibkr", None)
+        try:
+            if ib is not None and ib.is_connected():
+                self._controle_ibkr_noyau()
+        except Exception as e:
+            log.debug(f"  Noms IBKR du noyau non préparés : {e}")
 
     def _prix_noyau(self, sym: str) -> Optional[float]:
         try:

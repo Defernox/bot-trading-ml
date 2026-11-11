@@ -347,6 +347,24 @@ def test_devise_ibkr_inattendue_noyau_ibkr_coupe(tmp_path, monkeypatch):
     assert b._system_alert.call_args[0][0] == "⚠️ Noyau IBKR désactivé"
 
 
+def test_noms_ibkr_resolus_avant_la_lecture_des_positions(tmp_path, monkeypatch):
+    """Fausse alerte « positions inconnues » du 12/11/2026 : au premier cycle, les
+    positions étaient lues avant que les contrats du noyau ne soient résolus."""
+    b = _bot(tmp_path, monkeypatch)
+    b.TRADE_IBKR, b._noyau_ibkr, b.iteration = True, None, 1
+    ordre = []
+    b.engine.ibkr.devise_base.return_value = "EUR"
+    b.engine.ibkr.verifier_contrats.side_effect = lambda ts: ordre.append("contrats") or {t: None for t in ts}
+    monkeypatch.setattr(b, "_get_account_state", lambda: ordre.append("positions") or (None, []))
+    b.engine._ibkr.is_connected.return_value = False
+    b._run_cycle({})
+    assert ordre == ["positions"]                    # IBKR injoignable : rien n'est tenté
+    b.engine._ibkr.is_connected.return_value = True
+    b._run_cycle({})
+    b._run_cycle({})
+    assert ordre == ["positions", "contrats", "positions", "positions"]   # une seule résolution
+
+
 # ── Migration unique ──────────────────────────────────────────────────────────
 
 def _registre_du_serveur(book):
