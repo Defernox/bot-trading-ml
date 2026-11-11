@@ -39,9 +39,20 @@ def test_classer(titre, categorie, gravite):
     assert (c.categorie, c.gravite) == (categorie, gravite)
 
 
-def test_le_resume_seul_ne_fait_pas_une_alerte_grave():
-    c = sen.classer("Chipmakers in focus today", "Analysts discuss a possible export ban on chips")
-    assert c.gravite == 2
+def test_le_resume_ne_cree_pas_d_alerte():
+    assert sen.classer("Chipmakers in focus today", "Analysts discuss a possible export ban").gravite == 0
+
+
+@pytest.mark.parametrize("titre, categorie, gravite", [     # dépêches réelles du 11/11/2026
+    ("'Nvidia is Preparing to Oust Nvidia CEO Jensen Huang'- WSJ", "dirigeant", 2),
+    ("Nvidia Stock Tumbles as Company Prepares To Remove Huang Following Second Affair (UPDATED)", "dirigeant", 2),
+    ("SEC Completes Distribution of Fair Fund from 2018 Tesla Settlement", "neutre", 0),
+    ("Microsoft Announces 2026 Partner of the Year Award Winners", "neutre", 0),
+    ("What Is Going On With Snap Stock on Wednesday?", "neutre", 0),
+])
+def test_classer_depeches_reelles(titre, categorie, gravite):
+    c = sen.classer(titre)
+    assert (c.categorie, c.gravite) == (categorie, gravite)
 
 
 # ── Chocs de prix ─────────────────────────────────────────────────────────────

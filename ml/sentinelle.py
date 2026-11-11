@@ -121,7 +121,10 @@ _LEXIQUE: tuple[tuple[str, int, tuple[str, ...]], ...] = (
         r"\binvestigation\b")),
     ("dirigeant", 2, (
         r"\b(ceo|cfo|chief executive|chief financial officer|chairman) (to )?(resign|step|depart|leav|quit|fired|ousted|out\b)",
-        r"(resigns|steps down|ousted|fired) as (ceo|cfo|chief|chairman)")),
+        r"(resigns|steps down|ousted|fired) as (ceo|cfo|chief|chairman)",
+        r"\b(oust\w*|remov\w*|fires?|fired|firing|replac\w*) .{0,40}\b(ceo|cfo|chief executive|chairman|founder)\b",
+        r"\b(ceo|cfo|chief executive|chairman)\b.{0,40}\b(ousted|removed|fired|steps? down|resign\w*|to leave|departure|exit)\b",
+        r"prepar\w+ to (remove|oust|replace|fire)\b")),
     ("droits_de_douane", 2, (
         r"\btariffs?\b", r"trade war", r"droits de douane")),
     ("mouvement", 1, (
@@ -155,20 +158,18 @@ class Classement:
 
 
 def classer(titre: str, resume: str = "") -> Classement:
-    """Catégorie et gravité d'une actualité. Le TITRE décide ; le résumé ne peut
-    que relever une gravité (jamais créer une alerte grave à lui seul : gravité
-    plafonnée à 2 quand seul le résumé correspond)."""
-    titre, resume = titre or "", resume or ""
+    """Catégorie et gravité d'une actualité. Seul le TITRE décide : sur les
+    dépêches réelles (essai du 12/11/2026), le résumé créait de fausses alertes
+    (un mot comme « fraud » ou « probe » au détour d'un rappel historique)."""
+    titre = titre or ""
     meilleur = Classement("neutre", 0)
     for cat, g, motifs in _COMPILE:
         for m in motifs:
             t = m.search(titre)
-            r = None if t else m.search(resume)
-            if not t and not r:
+            if not t:
                 continue
-            grav = g if t else min(g, 2)
-            if grav > meilleur.gravite:
-                meilleur = Classement(cat, grav, (t or r).group(0).lower())
+            if g > meilleur.gravite:
+                meilleur = Classement(cat, g, t.group(0).lower())
             break
     if meilleur.gravite == 0 and any(m.search(titre) for m in _COMPILE_POSITIF):
         return Classement("positif", 0)
